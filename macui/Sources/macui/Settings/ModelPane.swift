@@ -1,22 +1,13 @@
 import SwiftUI
 import AppKit
 
-/// 模型管理 Pane。列出本地模型、显示元信息、允许分配到两个槽位。
+/// 模型管理 Pane。列出本地模型、显示元信息、允许分配到 ASR 槽位。
 ///
-/// 阶段 1+ 改进（按"第一性原理"重构）：
-/// - **不**再有"设为默认"按钮（误导：让人以为是切 ASR 开关）
-/// - 改为两个槽位：「中文 ASR」/「非中文 ASR」
-/// - 用户点"作为中文 ASR" / "作为非中文 ASR" → 写 model_state.json
-/// - 槽位是项目作者认为用户应该配置的两个独立维度（中英文场景是
-///   不同的硬件/速度要求，用户分开选更合理）
+/// Nemotron-Streaming 单模型路线:
 ///
 /// 阶段 1 只做本地模型管理：
 /// - 列出 ~/Library/Application Support/whicc/models/ 下的子目录
 /// - 每个模型显示：名字、大小、backend 类型、已分配到哪个槽位
-///
-/// Python 端**不**读 chinese_asr / non_chinese_asr 字段（按用户
-/// 2026-06-24 决定先不动 Python 端）；这两个槽位目前仅 macui 内部
-/// 表示用户的"我希望中文用 X / 非中文用 Y"的意图。
 ///
 /// 阶段 2/3 计划（不在这里实现）：
 /// - Python 端按槽位选择模型
@@ -61,10 +52,8 @@ struct ModelPane: View {
                 }
             )
 
-            // 推荐搭配提示：项目作者根据经验给出"哪种场景用哪个模型"
-            // 的指南,放在 header 下面、所有槽位卡片之上。用户进页面
-            // 第一眼看到的是这个,再去下面选具体模型 ID。
-            Text("推荐搭配：识别中文用 Qwen3-ASR,英文用 Nemotron 效果比较好")
+            // Nemotron 多语言覆盖中英文,中文场景下需要更长累积时间避免 ASR 幻觉。
+            Text("Nemotron-Streaming 覆盖中英文。中文建议累积更长时间(>= 5s)再切句。")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 4)
@@ -107,28 +96,10 @@ struct ModelPane: View {
                 .controlSize(.small)
             }
 
-            // 槽位 1：中文识别
-            // 按"第一性原理"：用户能配置的是「中文用 X / 非中文用 Y」两个独立
-            // 槽位，不是"切 ASR 开关"。下拉只有 2 个选项：「推荐」（项目作者
-            // 写死的 Qwen3-ASR ID）+「其他」（手动输入任意 HF ID）。
+            // ASR 模型槽位。下拉只有 2 个选项:「推荐」(项目作者写死的 Nemotron ID)+「其他」(手动输入任意 HF ID)。
             SettingsCard {
                 slotPicker(
-                    title: "中文语音识别 ASR模型，次要模型，在识别为中文和方言时自动启用",
-                    recommendedID: Self.recommendedChineseASR,
-                    isRecommendedReady: isFullyDownloaded(Self.recommendedChineseASR),
-                    currentValue: Binding(
-                        get: { modelState.chineseASR },
-                        set: { modelState.setChineseASR($0); Self.restartASRBackend() }
-                    ),
-                    isCurrentReady: isFullyDownloaded(modelState.chineseASR),
-                    onDownload: { downloadState.requestDownload(modelId: $0) }
-                )
-            }
-
-            // 槽位 2：非中文识别
-            SettingsCard {
-                slotPicker(
-                    title: "非中文语音识别 ASR模型，优先级最高，默认启用该模型",
+                    title: "ASR 模型,中英文共用,默认启用 Nemotron-Streaming",
                     recommendedID: Self.recommendedNonChineseASR,
                     isRecommendedReady: isFullyDownloaded(Self.recommendedNonChineseASR),
                     currentValue: Binding(
@@ -186,7 +157,6 @@ struct ModelPane: View {
 
     @ViewBuilder
     private func modelRow(_ model: ModelState.ModelInfo) -> some View {
-        let isChineseASR = model.id == modelState.chineseASR
         let isNonChineseASR = model.id == modelState.nonChineseASR
         let isCurrent = model.id == modelState.currentModel
         HStack(alignment: .top) {
@@ -207,8 +177,8 @@ struct ModelPane: View {
                     Text(Self.formatBytes(model.sizeBytes))
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    if isChineseASR || isNonChineseASR || isCurrent {
-                        slotBadge(text: slotLabel(isChineseASR: isChineseASR, isNonChineseASR: isNonChineseASR, isCurrent: isCurrent))
+                    if isNonChineseASR || isCurrent {
+                        slotBadge(text: slotLabel(isNonChineseASR: isNonChineseASR, isCurrent: isCurrent))
                     }
                 }
             }
@@ -237,16 +207,14 @@ struct ModelPane: View {
         return modelState.currentModel
     }
 
-    /// 显示在模型行下方的槽位标签：哪个槽位占用了这个模型。
-    /// 比如"中文 ASR · 当前"表示这个模型被分配到中文槽位并且在运行。
+    /// 显示在模型行下方的槽位标签:哪个槽位占用了这个模型。
+    /// 比如"ASR · 当前"表示这个模型被分配到 ASR 槽位并且在运行。
     private func slotLabel(
-        isChineseASR: Bool,
         isNonChineseASR: Bool,
         isCurrent: Bool
     ) -> String {
         var parts: [String] = []
-        if isChineseASR { parts.append("中文 ASR") }
-        if isNonChineseASR { parts.append("非中文 ASR") }
+        if isNonChineseASR { parts.append("ASR") }
         if isCurrent { parts.append("当前") }
         return parts.joined(separator: " · ")
     }
@@ -260,17 +228,15 @@ struct ModelPane: View {
     }
 
     /// 项目作者写死的「推荐 ASR」ID。
-    /// 下拉的第一个选项就指向这两个值——保留向后兼容（项目作者觉得
-    /// 当前 nemotron 1.5GB + qwen3 800MB 是最好的搭配）。
-    /// 与 whicc.py:28 `DEFAULT_MODEL` + whicc.py:33 `QWEN3_MODEL` 对齐。
-    private static let recommendedChineseASR = "mlx-community/Qwen3-ASR-0.6B-4bit"
-    private static let recommendedNonChineseASR = "mlx-community/nemotron-3.5-asr-streaming-0.6b"
+    /// 下拉的第一个选项就指向这个值——Nemotron-Streaming 单模型路线。
+    /// 与 whicc.py:DEFAULT_MODEL 对齐。
+    private static let recommendedNonChineseASR = "nvidia/nemotron-3.5-asr-streaming-0.6b"
 
     /// 槽位选择器：下拉框只有 2 个选项 ——
-    ///   - 「推荐」（项目作者写死的 ID，跟 whicc.py:QWEN3_MODEL / 默认 nemotron 对齐）
+    ///   - 「推荐」（项目作者写死的 Nemotron ID）
     ///   - 「其他」（手动输入任意 HF ID）
     /// 选「推荐」时不显示输入框（默认值就是它），选「其他」才显示输入框。
-    /// 手动输入时输入框 placeholder 是 `mlx-community/`（MLX 官方组织前缀）。
+    /// 手动输入时输入框 placeholder 是 `nvidia/`（NVIDIA 官方组织前缀）。
     ///
     /// 注意：之前接受 `models: [ModelInfo]` 参数用来判断本地是否已下载、
     /// 给下拉加"已下载/未下载"后缀——已删除。模型是用户本地数据，仓库里
@@ -301,9 +267,9 @@ struct ModelPane: View {
                         .font(.system(size: 11))
                 }
             }
-            // 下拉框：两个选项
-            //   - 推荐（项目作者写死的 ID，标签如 "Qwen3-ASR-0.6B-4bit (推荐)"）
-            //   - 其他（手动输入）
+            // 下拉框:两个选项
+            //   - 推荐(项目作者写死的 ID,标签如 "nemotron-3.5-asr-streaming-0.6b (推荐)")
+            //   - 其他(手动输入)
             Picker(
                 "",
                 selection: Binding(
@@ -348,7 +314,7 @@ struct ModelPane: View {
             // 把正在输入的内容覆盖回磁盘旧值(打字被吃/光标乱跳)。
             if currentValue.wrappedValue != recommendedID {
                 DebouncedModelField(
-                    placeholder: "mlx-community/",
+                    placeholder: "nvidia/",
                     current: currentValue.wrappedValue,
                     onCommit: { currentValue.wrappedValue = $0 }
                 )
@@ -527,7 +493,7 @@ struct ModelPane: View {
     /// 之前两版都有缺陷:
     /// 1. 只看 `modelState.models.contains { $0.id == id }` ——
     ///    `scanModels` 是 `contentsOfDirectory` 扫目录,只要目录存在就算。
-    ///    HuggingFace / mlx-audio 下载是先建目标目录再写文件,所以下载
+    ///    HuggingFace 下载是先建目标目录再写文件,所以下载
     ///    启动后很快 poller 就看到这个目录,绿勾提前出。
     /// 2. 加上 `!downloadState.downloads[modelId].isActive` —— 覆盖
     ///    了"下载中"场景,但**冷启动**后(进程刚启动 downloadState 为空)
@@ -535,7 +501,7 @@ struct ModelPane: View {
     ///
     /// 现在依赖 `ModelInfo.isComplete`(由 scanModels 通过检查
     /// `<model_dir>/{id_safe}.complete` 标记文件得出)。Python 端的
-    /// `model_downloader.py` 是在发 `completed` 事件**之后**立刻写
+    /// `model_downloader.py` 是在发 `completed` 事件**之前**立刻写
     /// 这个标记,所以:
     ///   - 下载中 → 标记不存在 → 绿勾 false
     ///   - 下载完成 → 标记存在 → 绿勾 true(冷启动仍然准)

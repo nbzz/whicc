@@ -19,14 +19,13 @@ import sys
 import shutil
 from collections import Counter
 
-import jieba
-import jieba.posseg as pseg
 
 EVENTS_PATH = "/tmp/whicc-out/translation_events.jsonl"
-GLOSSARY_PATH = os.path.join(os.path.dirname(__file__), "glossary.json")
-META_PATH = os.path.join(os.path.dirname(__file__), "_glossary_meta.json")
-CONTROL_PATH = os.path.join(os.path.dirname(__file__), "_glossary_control.json")
-CHANGES_PATH = os.path.join(os.path.dirname(__file__), "_glossary_changes.jsonl")
+GLOSSARY_DIR = os.environ.get("WHICC_GLOSSARY_DIR") or os.path.dirname(__file__)
+GLOSSARY_PATH = os.path.join(GLOSSARY_DIR, "glossary.json")
+META_PATH = os.path.join(GLOSSARY_DIR, "_glossary_meta.json")
+CONTROL_PATH = os.path.join(GLOSSARY_DIR, "_glossary_control.json")
+CHANGES_PATH = os.path.join(GLOSSARY_DIR, "_glossary_changes.jsonl")
 # LM Studio fallback URL — 从 lang_config.json 读 (translation_fallback_url)。
 # 局域网地址,别人电脑 glossary_refresher 在 Hermes 搜不到术语时调这里翻译会
 # 连不上 → 静默失败 (整个术语被跳过)。现在从 lang_config.json 读,跟 macui
@@ -51,6 +50,8 @@ def _load_lm_studio_url() -> str:
             return ""
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
+        if cfg.get("translation_enabled") is not True:
+            return ""
         url = (cfg.get("translation_fallback_url") or "").strip()
         return url.rstrip("/") + "/v1/chat/completions" if url else ""
     except (FileNotFoundError, json.JSONDecodeError, OSError):
@@ -114,28 +115,46 @@ def _now_with_tz() -> str:
 
 # ── 事件采样 ──
 
-def load_events(n: int = SAMPLE_LINES) -> list[str]:
+def _recent_lines(file):
+    """从末尾按块倒读，跨块的 UTF-8 行拼好再解析。"""
+    pos = file.seek(0, os.SEEK_END)
+    tail = b""
+    while pos:
+        size = min(pos, 65536)
+        pos -= size
+        file.seek(pos)
+        lines = (file.read(size) + tail).split(b"\n")
+        tail = lines[0] if len(lines[0]) <= 1_000_000 else b""
+        yield from reversed(lines[1:])
+    yield tail
+
+
+def load_events(n: int = SAMPLE_LINES, path=None) -> list[str]:
+    sources = []
+    if n <= 0:
+        return sources
     try:
-        with open(EVENTS_PATH, "r", encoding="utf-8") as f:
-            lines = f.readlines()
+        with open(path or EVENTS_PATH, "rb") as f:
+            for line in _recent_lines(f):
+                if b"translation_final" not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict) or e.get("event_type") != "translation_final":
+                    continue
+                if str(e.get("source_key", "")).startswith(("init-", "notice-", "monitor-")):
+                    continue
+                src = e.get("source_text")
+                if isinstance(src, str) and src.strip():
+                    sources.append(src.strip())
+                    if len(sources) == n:
+                        break
     except FileNotFoundError:
         return []
-    sources = []
-    for line in reversed(lines):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            e = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if e.get("event_type") == "translation_final":
-            src = e.get("source_text", "").strip()
-            if src:
-                sources.append(src)
-            if len(sources) >= n:
-                break
-    return list(reversed(sources))
+    sources.reverse()
+    return sources
 
 
 # ── jieba 提取候选术语 ──
@@ -144,6 +163,8 @@ def extract_candidates(sources: list[str]) -> list[str]:
     """用 jieba 分词 + 词频 + 词性筛选候选术语。"""
     word_freq = Counter()
     combined = "\n".join(sources)
+
+    import jieba.posseg as pseg
 
     # jieba 词性标注：nr=人名, ns=地名, nt=机构名, nz=其他专名, n=名词
     PROPER_NOUN_POS = {"nr", "ns", "nt", "nz", "n", "eng"}
@@ -257,18 +278,24 @@ def load_glossary() -> dict:
     try:
         with open(GLOSSARY_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-        for key in ("zh2en", "en2zh", "_meta"):
-            if key not in data:
-                data[key] = {} if key != "_meta" else {}
-        return data
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {"en2zh": {}, "zh2en": {}, "_meta": {}}
+    except FileNotFoundError:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("词库格式错误")
+    for key in ("zh2en", "en2zh", "_meta"):
+        value_type = dict if key == "_meta" else str
+        section = data.setdefault(key, {})
+        if not isinstance(section, dict) or not all(isinstance(v, value_type) for v in section.values()):
+            raise ValueError(f"词库字段 {key} 格式错误")
+    return data
 
 
 def save_glossary(glossary: dict):
-    with open(GLOSSARY_PATH, "w", encoding="utf-8") as f:
+    tmp = GLOSSARY_PATH + ".refresh.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(glossary, f, ensure_ascii=False, indent=2)
         f.write("\n")
+    os.replace(tmp, GLOSSARY_PATH)
 
 
 def _now_ts() -> str:
@@ -305,16 +332,18 @@ def cleanup_glossary(glossary: dict) -> list[str]:
     en2zh = glossary.get("en2zh", {})
     removed = []
 
-    # 清理无效术语（zh 不含 CJK 或含拉丁字符的脏数据）
-    for zh in list(zh2en.keys()):
-        if not _is_cjk(zh) or re.search(r'[a-zA-Z]', zh):
-            removed.append(zh)
-    for en in list(en2zh.keys()):
-        if _is_cjk(en) or not re.search(r'[a-zA-Z]', en):
-            removed.append(en)
-
-    for term, info in list(meta.items()):
-        source = info.get("source", "lm")
+    # 仅处理有明确自动来源的词条。手工词和旧版无来源的词可能包含中英文混排。
+    lifetimes = {"hermes": EXPIRE_HERMES, "web": EXPIRE_WEB, "lm": EXPIRE_LM}
+    for term, info in meta.items():
+        source = info.get("source")
+        if source not in lifetimes:
+            continue
+        if term in zh2en and (not _is_cjk(term) or re.search(r'[a-zA-Z]', term)):
+            removed.append(term)
+            continue
+        if term in en2zh and (_is_cjk(term) or not re.search(r'[a-zA-Z]', term)):
+            removed.append(term)
+            continue
         last_used_str = info.get("last_used", info.get("added", ""))
         hits = info.get("hits", 0)
 
@@ -325,8 +354,7 @@ def cleanup_glossary(glossary: dict) -> list[str]:
             last_used_ts = now
 
         age = now - last_used_ts
-        expire = {EXPIRE_HERMES: EXPIRE_HERMES, "hermes": EXPIRE_HERMES,
-                  "web": EXPIRE_WEB, "lm": EXPIRE_LM}.get(source, EXPIRE_LM)
+        expire = lifetimes[source]
 
         # 0 次命中的术语更快过期（减半）
         if hits == 0:
@@ -340,10 +368,12 @@ def cleanup_glossary(glossary: dict) -> list[str]:
         # 双向清理
         if term in zh2en:
             en = zh2en.pop(term)
-            en2zh.pop(en, None)
+            if en2zh.get(en) == term:
+                del en2zh[en]
         elif term in en2zh:
             zh = en2zh.pop(term)
-            zh2en.pop(zh, None)
+            if zh2en.get(zh) == term:
+                del zh2en[zh]
 
     glossary["_meta"] = meta
     return removed
@@ -594,7 +624,10 @@ def run_once() -> tuple[dict, int]:
         print("[refresher] Hermes Agent 无新术语，跳过", flush=True)
         return {}, 0
 
-    # Step 3: 合并入库 + 记录元数据
+    # 搜索期间用户可能暂停学习或手动改过词库。
+    if _is_paused():
+        return {}, 0
+    glossary = load_glossary()
     added_count = 0
     added_terms = {}  # {zh: (en, source)} 实际入库的
     now_str = _now_ts()
@@ -603,7 +636,7 @@ def run_once() -> tuple[dict, int]:
     meta = glossary.setdefault("_meta", {})
     skipped = 0
     for zh, (en, source) in translated.items():
-        if zh in zh2en:
+        if zh in zh2en or en in en2zh:
             continue
         if len(zh2en) >= MAX_GLOSSARY_SIZE:
             continue

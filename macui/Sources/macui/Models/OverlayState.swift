@@ -3,14 +3,56 @@ import SwiftUI
 
 // MARK: - Caption
 
-/// A committed subtitle. Source key is the identity; everything else is
-/// presentation.
+/// 同一句的显示状态从识别到定稿都保留原来的 id。
 struct OverlayCaption: Identifiable, Equatable {
     let id: String          // source_key from event
     var sourceText: String
     var translatedText: String
     var mode: String        // append_only / small_rewrite_tail / reset_full / partial_cache_hit
     var translateMs: Double
+    var sequence: UInt64? = nil
+    var isFinal = true
+    var sourceConfirmed = false
+    var stableTranslation = ""
+
+    func showsSource(_ preference: Bool) -> Bool {
+        !sourceText.isEmpty && (preference || translatedText.isEmpty)
+    }
+}
+
+/// 浮窗与设置页共用同一组阅读偏好。切换阅读方式不清空会话。
+struct ReadingPreferences: Equatable {
+    enum Placement: String { case corner, bottom }
+    enum Mode: String { case bilingual, article }
+    enum Alignment: String { case left, center }
+
+    var placement: Placement = .corner
+    var mode: Mode = .bilingual
+    var order: BilingualLayout = .translationTop
+    var alignment: Alignment = .left
+    var articleSize: CGFloat = 20
+
+    var textAlignment: TextAlignment {
+        mode == .bilingual && alignment == .center ? .center : .leading
+    }
+
+    init() {}
+
+    init(json: [String: Any]) {
+        placement = Placement(rawValue: json["overlay_placement"] as? String ?? "") ?? .corner
+        mode = Mode(rawValue: json["reading_mode"] as? String ?? "") ?? .bilingual
+        order = BilingualLayout(rawValue: json["bilingual_layout"] as? String ?? "") ?? .translationTop
+        alignment = Alignment(rawValue: json["bilingual_alignment"] as? String ?? "") ?? .left
+        if let size = json["article_font_size"] as? Double { articleSize = max(14, min(36, size)) }
+    }
+
+    func write(to json: inout [String: Any]) {
+        json["overlay_placement"] = placement.rawValue
+        json["reading_mode"] = mode.rawValue
+        json["bilingual_layout"] = order.rawValue
+        json["bilingual_alignment"] = alignment.rawValue
+        json["article_font_size"] = Double(articleSize)
+    }
 }
 
 // MARK: - Bilingual layout
@@ -72,7 +114,7 @@ enum AudioSource: String, CaseIterable, Identifiable, Sendable {
 
 private enum FontLimit {
     static let transMin: CGFloat = 12
-    static let transMax: CGFloat = 48
+    static let transMax: CGFloat = 52
     static let transStep: CGFloat = 2
 
     static let srcMin: CGFloat = 9
@@ -160,16 +202,26 @@ final class OverlayState: ObservableObject {
 
     // MARK: Published state
 
-    @Published var committed: OverlayCaption?
+    let captions = CaptionTimeline()
+    @Published private(set) var review: [OverlayCaption]?
+    private(set) var reviewOffset = 0
+    @Published private(set) var notice: String?
 
-    /// Partial ASR text — shown below committed (or above, see bilingualLayout)
-    @Published var draftSourceText: String?
-    @Published var draftTranslatedText: String?
-    @Published var draftStablePrefixLen: Int = 0
+    var reviewable: [OverlayCaption] {
+        captions.finalized.filter { showSource || !$0.translatedText.isEmpty }
+    }
 
-    /// History (most-recent last), capped at 80.
-    @Published var history: [OverlayCaption] = []
-    let maxHistory = 80
+    func beginReview() {
+        let snapshot = reviewable
+        if !snapshot.isEmpty {
+            reviewOffset = captions.articleOffset
+            review = snapshot
+        }
+    }
+
+    func returnToLive() {
+        review = nil
+    }
 
     /// Startup banner — assembled from the `init-…` events emitted by
     /// `BackendLauncher` (打包模式启动时写)。`nil` once the first real
@@ -179,7 +231,6 @@ final class OverlayState: ObservableObject {
     @Published var startupBannerVisible: Bool = false
 
     // Counters
-    @Published var totalTranslated: Int = 0
     @Published var totalErrors: Int = 0
 
     // ASR status banner (transient)
@@ -190,22 +241,26 @@ final class OverlayState: ObservableObject {
     // ASR backend name (parsed from `status` events)
     @Published var asrBackend: String = "nemotron"
 
-    // Lost drafts log
-    private static var lostDraftsPath: String { AppPaths.runDir + "/lost_drafts.jsonl" }
-    private var pendingDraftSrc: String?
-    private var pendingDraftTrans: String?
-    private var pendingDraftTs: Double = 0
+    private weak var config: LangConfig?
+    @Published var reading = ReadingPreferences() {
+        didSet { if reading != oldValue { config?.setReading(reading) } }
+    }
+    @Published var transFontSize: CGFloat = 32 {
+        didSet { config?.setTransFontSize(transFontSize) }
+    }
+    @Published var srcFontSize: CGFloat = 18 {
+        didSet { config?.setSrcFontSize(srcFontSize) }
+    }
 
-    // Font sizes
-    @Published var transFontSize: CGFloat = 32
-    @Published var srcFontSize: CGFloat = 18
-
-    // Visibility / layout
-    @Published var showSource: Bool = true
-    @Published var showHistory: Bool = true
-    @Published var bilingualLayout: BilingualLayout = .translationTop
-    /// Remember the user's manual preference for source visibility.
-    @Published var userWantsSource: Bool = true
+    var showSource: Bool {
+        get { reading.mode == .bilingual }
+        set { reading.mode = newValue ? .bilingual : .article }
+    }
+    var bilingualLayout: BilingualLayout {
+        get { reading.order }
+        set { reading.order = newValue }
+    }
+    @Published var showHistory = true
 
     // Subtitle typeface (user-pickable from the HUD)
     @Published var fontChoice: SubtitleFont = .rounded
@@ -220,14 +275,34 @@ final class OverlayState: ObservableObject {
     // Subtitle accent color. Used to live in `ContentView` as @State
     // and was never persisted — moving it here so the Settings pane
     // can read/write it through the same path as `fontChoice`.
-    @Published var style: OverlayStyle = .white
+    @Published var style: OverlayStyle = .white {
+        didSet { config?.setSubtitleColor(style.rawValue) }
+    }
     /// 自定义色（`style == .custom` 时使用）。默认 nil = 没自定义过。
     /// 渲染字幕时，`OverlayState.resolvedAccent` 优先用 customColor，
     /// 否则 fallback 到 style.accent。
     @Published var customColor: Color? = nil
 
     // Background opacity
-    @Published var bgOpacity: CGFloat = 0.85
+    @Published var bgOpacity: CGFloat = 0.85 {
+        didSet {
+            if oldValue > 0 && bgOpacity == 0 { previousOpacity = oldValue }
+            config?.setBgOpacity(bgOpacity)
+        }
+    }
+    private var previousOpacity: CGFloat = 0.85
+
+    func toggleBackground() {
+        bgOpacity = bgOpacity == 0 ? previousOpacity : 0
+    }
+
+    var lightPanel: Bool {
+        style == .custom && CaptionInk.luminance(NSColor(resolvedAccent)) < 0.17
+    }
+    var panelColor: NSColor {
+        let surface = lightPanel ? NSColor.white : NSColor(srgbRed: 0.055, green: 0.065, blue: 0.085, alpha: 1)
+        return surface.withAlphaComponent(bgOpacity)
+    }
 
     /// 音频采集源——HUD ASR chip 的 icon (speaker / mic) 跟它绑定。
     /// 点击 chip 切换 → state.audioSource 立即改 → 写 lang_config.json
@@ -245,7 +320,7 @@ final class OverlayState: ObservableObject {
     @Published var softShadowRadius: CGFloat = 4
 
     /// 用户在 AppearancePane 里调节外观时 → true（持续 5s）。
-    /// 让没字幕时显示项目简介作为"调节中的视觉参考"。关掉 Pane / 不
+    /// 让没字幕时显示双语样例作为"调节中的视觉参考"。关掉 Pane / 不
     /// 操作 5s 后自动重置为 false，字幕区恢复空白。
     /// 这样保证字幕区平时是干净的，不会被一个常驻的占位卡打扰。
     @Published var showIdlePreview: Bool = false
@@ -263,33 +338,20 @@ final class OverlayState: ObservableObject {
         }
     }
 
-    // HUD chrome (driven by hover / key window). Default-visible so
-    // the user sees controls immediately on launch; hover still
-    // toggles fade for a clean look during drag-select.
-    @Published var isChromeVisible: Bool = true
+    // 空闲时保留入口。第一句到达后自动让出空间，移入窗口就能操作。
+    @Published var isChromeVisible: Bool = false
     @Published var isWindowActive: Bool = true
-
-    // Measured HUD plate height, reported up via `HUDHeightKey` from
-    // `ContentView`. `SubtitleStageView` reads this to keep the
-    // committed caption clear of the HUD's footprint.
-    @Published var hudHeight: CGFloat = 0
+    var controlsVisible: Bool {
+        review == nil && !startupBannerVisible
+            && (isChromeVisible || (isWindowActive && captions.current == nil))
+    }
 
     // MARK: - Init
 
-    /// We don't keep a strong reference to `LangConfig` — the
-    /// settings window owns that. We just borrow it once at init
-    /// time to seed the persisted appearance defaults.
-    ///
-    /// Five appearance fields are restored here:
-    /// - `fontChoice` (SubtitleFont raw value)
-    /// - `style` (OverlayStyle raw value, the accent color)
-    /// - `transFontSize` / `srcFontSize` (caption line heights)
-    /// - `bgOpacity` (window background opacity)
-    ///
-    /// Unknown / missing keys fall back to the hard-coded default
-    /// above so a stale `lang_config.json` never bricks the UI.
     init(langConfig: LangConfig? = nil) {
         guard let langConfig else { return }
+        defer { self.config = langConfig }
+        reading = langConfig.reading
         if let restored = SubtitleFont(rawValue: langConfig.subtitleFont) {
             fontChoice = restored
         }
@@ -312,13 +374,13 @@ final class OverlayState: ObservableObject {
             customColor = parsed
         }
         if langConfig.transFontSize > 0 {
-            transFontSize = langConfig.transFontSize
+            transFontSize = min(FontLimit.transMax, max(FontLimit.transMin, langConfig.transFontSize))
         }
         if langConfig.srcFontSize > 0 {
-            srcFontSize = langConfig.srcFontSize
+            srcFontSize = min(FontLimit.srcMax, max(FontLimit.srcMin, langConfig.srcFontSize))
         }
-        if langConfig.bgOpacity > 0 {
-            bgOpacity = langConfig.bgOpacity
+        if langConfig.bgOpacity >= 0 {
+            bgOpacity = min(1, langConfig.bgOpacity)
         }
         // audio_source: 非法/空 rawValue 解析失败 → 保持默认 .system。
         // macui Settings 里改这个键 → SIGHUP whicc.py 热切换。
@@ -328,201 +390,58 @@ final class OverlayState: ObservableObject {
         // 阴影参数——存 0~1 / 0~N。strongShadow 默认 0.7 跟 Palette 之前
         // hard-coded 一致，softShadow 默认 0.4 同。radius 默认 16/4
         // 跟 Palette.textShadowRadius/textShadowSoftRadius 一致。
-        // LangConfig 没这 4 键时用 default；0 或负值视为未设。
-        if langConfig.strongShadowOpacity > 0 {
+        // 0 表示关闭效果，负值才无效。
+        if langConfig.strongShadowOpacity >= 0 {
             strongShadowOpacity = langConfig.strongShadowOpacity
         }
-        if langConfig.softShadowOpacity > 0 {
+        if langConfig.softShadowOpacity >= 0 {
             softShadowOpacity = langConfig.softShadowOpacity
         }
-        if langConfig.strongShadowRadius > 0 {
+        if langConfig.strongShadowRadius >= 0 {
             strongShadowRadius = langConfig.strongShadowRadius
         }
-        if langConfig.softShadowRadius > 0 {
+        if langConfig.softShadowRadius >= 0 {
             softShadowRadius = langConfig.softShadowRadius
         }
     }
 
     // MARK: - Event dispatch
 
-    /// Apply a translation event from `translation_events.jsonl`.
-    /// 这个 watcher 处理的事件类型(由 translate_stream.py 写入):
-    /// - translation_partial (含 streaming token)
-    /// - translation_final / translation_reset
-    /// - translation_error
-    /// - init-* (启动 banner ping,见 BackendLauncher.writeStartupPings)
-    ///
-    /// 下面 switch 里的 `case "partial"` / `case "final"` / `case "status"`
-    /// 分支是为兼容历史 whicc.py 已经合并的事件流写的,当前 main.swift args
-    /// 下走不到(events.jsonl 走 applyTranscription),但留着不影响行为 —
-    /// 改 args 时不需要同时改这段。
     func apply(_ event: TranslationEvent) {
-        // Startup banner pings:BackendLauncher 在 .app 启动时写 init-…
-        // caption events 跟用户对话。我们把它们挡在这,不进 `history`,
-        // 不显示成真字幕。 The
-        // first non-init event closes the banner.
-        if let key = event.sourceKey, key.hasPrefix("init-") {
-            applyStartupPing(translated: event.translatedFullText,
-                             source: event.sourceText)
-            return
-        }
-
-        switch event.eventType {
-        case "translation_final", "translation_reset":
-            applyFinal(event)
-        case "translation_partial":
-            // Streaming-token events carry the cumulative translation
-            // in `translatedFullText`. Skip the stable-prefix /
-            // deduplication machinery in applyPartial — the caller
-            // wants the latest cumulative verbatim, not the
-            // partial diff against an earlier snapshot. Legacy
-            // (non-streaming) partials still go through the
-            // diff-based path.
-            if event.isStreamingToken == true,
-               let full = event.translatedFullText {
-                draftTranslatedText = full
-                // draftStablePrefixLen is intentionally left alone —
-                // streaming tokens are append-only, so the "stable"
-                // prefix is whatever was stable before the stream
-                // started.
-            } else {
-                applyPartial(event)
+        if let key = event.sourceKey {
+            if key.hasPrefix("init-") {
+                guard captions.rows.isEmpty else { return }
+                applyStartupPing(translated: event.translatedFullText, source: event.sourceText)
+                return
             }
-        case "translation_error":
+            if key.hasPrefix("monitor-") || key.hasPrefix("notice-") {
+                notice = event.translatedFullText ?? event.sourceText
+                noticeExpires = Date().addingTimeInterval(5)
+                return
+            }
+        }
+        if event.isTranslationError {
             totalErrors += 1
-
-        // Whicc transcription events (already-merged pipeline)
-        case "partial":
-            if let text = event.text, !text.isEmpty {
-                draftSourceText = Self.deduplicateRepeated(text)
-                draftStablePrefixLen = 0
-                draftTranslatedText = nil
-            }
-        case "final":
-            if let text = event.text, !text.isEmpty {
-                let key = event.sourceKey ?? UUID().uuidString
-                let caption = OverlayCaption(
-                    id: key,
-                    sourceText: text,
-                    translatedText: "",
-                    mode: "final",
-                    translateMs: event.translateMs ?? 0
-                )
-                withAnimation(.easeOut(duration: 0.18)) {
-                    if let current = committed {
-                        history.append(current)
-                        if history.count > maxHistory {
-                            history.removeFirst(history.count - maxHistory)
-                        }
-                    }
-                    committed = caption
-                }
-                clearDraft()
-                totalTranslated += 1
-            }
-        case "status":
-            handleStatus(event.status ?? "", colorKey: event.statusColor)
-
-        default:
-            break
+        } else if event.isStatus || event.eventType == "discard" {
+            applyTranscription(event)
+        } else if event.isPartial || event.isFinal || event.isTranslationPartial || event.isTranslationFinal {
+            captions.receive(event, sourceOnly: event.isFinal)
+            if startupBannerVisible { dismissStartupBanner(animated: true) }
         }
     }
 
-    /// Fast path: ASR-only events from the secondary transcription file
-    /// (events.jsonl, written by whicc.py)。状态/部分识别走这条路。
-    /// 字幕最终提交走 apply() 那条 (translation_final 带翻译) — 详见下。
-    ///
-    /// 历史:之前一度让这里 commit ASR final,但导致翻译模式下 UI 抖一下
-    /// (commit 一个"无翻译"caption → 紧接着 apply 的 translation_final 再
-    /// commit 一个"有翻译"caption 顶掉它,正式字幕先显示原文 → 闪现翻译)。
-    ///
-    /// 那次引入的理由是"修纯 ASR 模式下字幕卡 draft",但忘了:
-    /// - 打包模式 BackendLauncher 用 --force-enable 启动 translate_stream,
-    ///   即使 lang_config.translationEnabled=False,translate_stream 也跑。
-    /// - translate_stream 总是消费 ASR final 后发 translation_final。
-    /// - apply() 的 applyFinal 处理 translation_final — caption 由这里 commit。
-    /// 所以"纯 ASR 模式字幕卡 draft"在打包版本不成立,字幕永远由 apply() 走。
-    ///
-    /// dev mode (用户自己用 swift run) 下 lang_config.translationEnabled=False
-    /// 时 translate_stream 会 sys.exit(1) 退出,不参与转写。翻译流不在了
-    /// → ASR final 没人接 → 字幕卡 draft。这是 dev mode 期望行为还是 bug,
-    /// 留给 P0 #5 决定;此处不动避免误改产品语义。
-    ///
-    /// draft 清理:draftTranslatedText 可能在翻译模式残留(用户切回纯 ASR)。
-    /// partial 来时只在残留非 nil 时清,纯 ASR 模式下 draftTranslatedText
-    /// 始终 nil,跳过无意义的写。
     func applyTranscription(_ event: TranslationEvent) {
-        switch event.eventType {
-        case "partial":
-            if let text = event.text, !text.isEmpty {
-                draftSourceText = Self.deduplicateRepeated(text)
-                draftStablePrefixLen = 0
-                if draftTranslatedText != nil {
-                    draftTranslatedText = nil
-                }
+        if event.eventType == "discard" {
+            captions.discard(event.sourceKey)
+        } else if event.isStatus {
+            if let raw = event.audioSource, let actual = AudioSource(rawValue: raw) {
+                audioSource = actual
             }
-        case "status":
             handleStatus(event.status ?? "", colorKey: event.statusColor)
-        default:
-            // events.jsonl 的 "final" 事件(纯 ASR final)走这里 ——
-            // 字幕最终提交由 apply() 的 translation_final 路径负责,不在这里。
-            break
+        } else if event.isPartial || event.isFinal {
+            captions.receive(event)
+            if startupBannerVisible { dismissStartupBanner(animated: true) }
         }
-    }
-
-    // MARK: - Draft → Final
-
-    private func applyPartial(_ event: TranslationEvent) {
-        let src = event.sourceText ?? event.deltaSourceText ?? ""
-        let trans = event.translatedDeltaText ?? event.translatedFullText
-
-        // Log only "complete" drafts that get replaced before becoming final.
-        if let oldSrc = pendingDraftSrc, let oldTrans = pendingDraftTrans,
-           !oldSrc.isEmpty, !oldTrans.isEmpty,
-           oldSrc != src,
-           Self.isCompleteSentence(oldTrans) {
-            logLostDraft(src: oldSrc, trans: oldTrans, reason: "complete_sentence_replaced")
-        }
-
-        if !src.isEmpty { draftSourceText = Self.deduplicateRepeated(src) }
-        draftTranslatedText = trans.map { Self.deduplicateRepeated($0) }
-        draftStablePrefixLen = event.sharedPrefixLen ?? 0
-
-        if let t = trans, !t.isEmpty {
-            pendingDraftSrc = src
-            pendingDraftTrans = t
-            pendingDraftTs = Date().timeIntervalSince1970
-        }
-    }
-
-    private func applyFinal(_ event: TranslationEvent) {
-        guard let sourceText = event.sourceText,
-              let translatedText = event.translatedFullText else { return }
-
-        let key = event.sourceKey ?? UUID().uuidString
-        let caption = OverlayCaption(
-            id: key,
-            sourceText: sourceText,
-            translatedText: translatedText,
-            mode: event.sourceUpdateMode ?? "unknown",
-            translateMs: event.translateMs ?? 0
-        )
-
-        withAnimation(.easeOut(duration: 0.18)) {
-            if let current = committed, current.id != caption.id {
-                history.append(current)
-                if history.count > maxHistory {
-                    history.removeFirst(history.count - maxHistory)
-                }
-            }
-            committed = caption
-        }
-        clearDraft()
-        pendingDraftSrc = nil
-        pendingDraftTrans = nil
-        totalTranslated += 1
-        // Real subtitle arrived — dismiss the startup banner.
-        dismissStartupBanner(animated: true)
     }
 
     // MARK: - Startup banner
@@ -593,17 +512,10 @@ final class OverlayState: ObservableObject {
         }
     }
 
-    func clearDraft() {
-        draftSourceText = nil
-        draftTranslatedText = nil
-        draftStablePrefixLen = 0
-    }
-
     // MARK: - Visibility controls
 
     func toggleSourceVisibility() {
         showSource.toggle()
-        userWantsSource = showSource
     }
 
     func cycleBilingualLayout() {
@@ -653,37 +565,21 @@ final class OverlayState: ObservableObject {
     // MARK: - Font & opacity
 
     func increaseFontSize() {
-        transFontSize = min(transFontSize + FontLimit.transStep, FontLimit.transMax)
+        if showSource { transFontSize = min(transFontSize + FontLimit.transStep, FontLimit.transMax) }
+        else { reading.articleSize = min(36, reading.articleSize + 1) }
     }
 
     func decreaseFontSize() {
-        transFontSize = max(transFontSize - FontLimit.transStep, FontLimit.transMin)
-    }
-
-    func adjustBgOpacity(delta: CGFloat) {
-        // 0.075 (almost transparent) ↔ 1.0 (opaque) ↔ 2.0 (pitch black)
-        // 三档循环,跨档时跳到下一档的端点。
-        let minOpacity: CGFloat = 0.075
-        var next = bgOpacity + delta
-        if bgOpacity >= 1.99 && delta > 0 {
-            // 在 2.0 端再加 → 跳到 0.075 重新开始循环
-            next = minOpacity
-        } else if bgOpacity <= 0.08 && delta < 0 {
-            // 已经在最透明档(0.075)还想再减 → 跳到 2.0 纯黑
-            next = 2.0
-        } else if next > 1.01 && bgOpacity < 1.99 {
-            // 跨过 1.0 → 跳到 2.0 纯黑档
-            next = 2.0
-        } else if next < minOpacity - 0.01 {
-            // 算上 delta 后低于下限 → 钳到 floor
-            next = minOpacity
-        }
-        bgOpacity = next
+        if showSource { transFontSize = max(transFontSize - FontLimit.transStep, FontLimit.transMin) }
+        else { reading.articleSize = max(14, reading.articleSize - 1) }
     }
 
     // MARK: - Status mapping
 
+    private var noticeExpires = Date.distantPast
+
     func tickStatus() {
+        if notice != nil && Date() > noticeExpires { notice = nil }
         if statusText != nil && Date() > statusExpireTime {
             statusText = nil
         }
@@ -705,6 +601,7 @@ final class OverlayState: ObservableObject {
 
     private func colorFromString(_ s: String?) -> Color {
         switch s {
+        case "red":    return .red
         case "orange": return .orange
         case "green":  return .green
         default:       return .white.opacity(0.40)
@@ -726,10 +623,8 @@ final class OverlayState: ObservableObject {
     private func handleStatus(_ status: String, colorKey: String?) {
         let color = colorFromString(colorKey)
 
-        // Always update the active backend (the status event names it).
-        if status.contains("Qwen3") {
-            asrBackend = "qwen3"
-        } else if status.contains("Nemotron") {
+        // Backend 标识:Nemotron。保留 Nemotron 判定以兼容历史 status 字符串。
+        if status.contains("Nemotron") {
             asrBackend = "nemotron"
         }
 
@@ -737,72 +632,6 @@ final class OverlayState: ObservableObject {
         // loading text to its natural expiry.
         if color == .green { return }
         setStatus(mapStatusText(status), color: color)
-    }
-
-    // MARK: - Lost drafts
-
-    private func logLostDraft(src: String, trans: String, reason: String) {
-        let entry: [String: Any] = [
-            "ts": Self.nowStr(),
-            "source_text": src,
-            "translated_text": trans,
-            "reason": reason,
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: entry),
-              let line = String(data: data, encoding: .utf8) else { return }
-        let lineWithNewline = line + "\n"
-        if let fh = FileHandle(forWritingAtPath: Self.lostDraftsPath) {
-            fh.seekToEndOfFile()
-            fh.write(lineWithNewline.data(using: .utf8) ?? Data())
-            fh.closeFile()
-        } else {
-            try? lineWithNewline.write(toFile: Self.lostDraftsPath, atomically: false, encoding: .utf8)
-        }
-    }
-
-    private static func isCompleteSentence(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespaces)
-        guard trimmed.count >= 10, let last = trimmed.last else { return false }
-        return "。！.!?".contains(last)
-    }
-
-    // MARK: - Whisper hallucination loop collapse
-
-    /// Collapse "ABCABCABC" → "ABC", "你好你好" → "你好". Returns text
-    /// unchanged when no obvious repetition is detected.
-    static func deduplicateRepeated(_ text: String) -> String {
-        let count = text.count
-        guard count > 6 else { return text }
-        let maxSeg = min(20, count / 3)
-        let chars = Array(text)
-
-        let firstChar = chars[0]
-        let isSingleCharPattern = chars.allSatisfy { $0 == firstChar }
-
-        for segLen in 1...maxSeg where count % segLen == 0 {
-            let reps = count / segLen
-            guard reps >= (isSingleCharPattern ? 10 : 3) else { continue }
-            let first = Array(chars[0..<segLen])
-            var dominated = true
-            for rep in 1..<min(reps, 4) {
-                let offset = rep * segLen
-                for i in 0..<segLen where chars[offset + i] != first[i] {
-                    dominated = false
-                    break
-                }
-                if !dominated { break }
-            }
-            if dominated {
-                return String(chars[0..<segLen])
-            }
-        }
-        return text
-    }
-
-private static func nowStr() -> String {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return f.string(from: Date())
     }
 
     // MARK: - Hex parsing for customColor
@@ -845,6 +674,6 @@ private static func nowStr() -> String {
 
     /// 渲染端使用的颜色：自定义色优先，否则用预设 accent。
     var resolvedAccent: Color {
-        customColor ?? style.accent
+        style == .custom ? customColor ?? style.accent : style.accent
     }
 }

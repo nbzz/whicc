@@ -30,6 +30,8 @@ private struct GlossaryEditor: View {
     @State private var editingEntry: GlossaryEntry?
     @State private var editingZh = ""
     @State private var editingEn = ""
+    @State private var saveFailed = false
+    @State private var writeFailed = false
     @State private var showClearConfirm = false
 
     private var filteredEntries: [GlossaryEntry] {
@@ -46,6 +48,9 @@ private struct GlossaryEditor: View {
             searchBar
             entriesCard
             addButton
+            if writeFailed {
+                Text("词库写入失败，请检查文件后重试。").foregroundStyle(.red)
+            }
         }
         .sheet(isPresented: $showAddSheet) {
             entrySheet(
@@ -65,6 +70,8 @@ private struct GlossaryEditor: View {
         }
     }
 
+    private var permanentCount: Int { state.entries.filter { $0.source != "event" }.count }
+
     @ViewBuilder
     private var header: some View {
         SettingsSectionHeader(
@@ -75,7 +82,7 @@ private struct GlossaryEditor: View {
                     // 拆成 "数字 + 条" 两段 Text 拼接,让 "条" 后缀走本地化表。
                     (Text("\(state.entries.count)") + Text(" 条"))
                         .font(.caption).foregroundColor(.secondary)
-                    if !state.entries.isEmpty {
+                    if permanentCount > 0 {
                         Button(role: .destructive) {
                             showClearConfirm = true
                         } label: {
@@ -86,11 +93,11 @@ private struct GlossaryEditor: View {
                         .help("清空词库")
                         .alert("确认清空？", isPresented: $showClearConfirm) {
                             Button("取消", role: .cancel) {}
-                            Button("清空", role: .destructive) { state.clearGlossary() }
+                            Button("清空", role: .destructive) { writeFailed = !state.clearGlossary() }
                         } message: {
                             // "删除全部 X 条术语" 拆成 "删除全部 " + 数字 + " 条术语",
                             // 让数字前后两段本地化片段都走 .strings 表。
-                            (Text("删除全部 ") + Text("\(state.entries.count)") + Text(" 条术语"))
+                            (Text("删除全部 ") + Text("\(permanentCount)") + Text(" 条术语"))
                         }
                     }
                     Toggle(isOn: Binding(
@@ -194,20 +201,22 @@ private struct GlossaryEditor: View {
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
-                Button {
-                    editingZh = entry.zh
-                    editingEn = entry.en
-                    editingEntry = entry
-                } label: {
-                    Image(systemName: "pencil")
+                if entry.source != "event" {
+                    Button {
+                        editingZh = entry.zh
+                        editingEn = entry.en
+                        editingEntry = entry
+                    } label: {
+                        Image(systemName: "pencil")
+                    }
+                    .buttonStyle(.plain)
+                    Button(role: .destructive) {
+                        writeFailed = !state.deleteEntry(zh: entry.zh)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                Button(role: .destructive) {
-                    state.deleteEntry(zh: entry.zh)
-                } label: {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(.plain)
             }
         }
         .padding(.vertical, 8)
@@ -225,7 +234,7 @@ private struct GlossaryEditor: View {
     }
 
     private func entrySheet(title: String, zh: String, en: String,
-                            onSave: @escaping (String, String) -> Void,
+                            onSave: @escaping (String, String) -> Bool,
                             onDismiss: @escaping () -> Void) -> some View {
         VStack(spacing: 12) {
             Text(title).font(.headline)
@@ -239,6 +248,9 @@ private struct GlossaryEditor: View {
                 TextField("translation", text: $editingEn)
                     .textFieldStyle(.roundedBorder)
             }
+            if saveFailed {
+                Text("术语重复或词库无法写入，请检查后重试。").foregroundStyle(.red)
+            }
             HStack {
                 Button("取消") {
                     editingZh = ""
@@ -247,7 +259,11 @@ private struct GlossaryEditor: View {
                 }
                 Spacer()
                 Button("保存") {
-                    onSave(editingZh, editingEn)
+                    guard onSave(editingZh, editingEn) else {
+                        saveFailed = true
+                        return
+                    }
+                    writeFailed = false
                     editingZh = ""
                     editingEn = ""
                     onDismiss()
@@ -260,6 +276,7 @@ private struct GlossaryEditor: View {
         .padding(20)
         .frame(width: 340)
         .onAppear {
+            saveFailed = false
             editingZh = zh
             editingEn = en
         }

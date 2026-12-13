@@ -18,7 +18,7 @@ final class OverlayWindowController: NSObject {
     var onOpenSettings: (() -> Void)?
 
     private(set) var panel: SubtitlePanel?
-    private var bgObserver: AnyCancellable?
+    private var observers = Set<AnyCancellable>()
 
     init(state: OverlayState,
          langConfig: LangConfig,
@@ -36,7 +36,8 @@ final class OverlayWindowController: NSObject {
 
     func show(using config: OverlayConfig) throws {
         let screen = try resolveScreen()
-        let rect = makeOverlayRect(config: config, on: screen)
+        let rect = Self.overlayRect(config: config, visible: screen.visibleFrame, fontSize: state.transFontSize,
+                                    placement: state.reading.placement)
 
         let panel = makePanel(rect: rect)
         let host = NSHostingView(
@@ -58,37 +59,48 @@ final class OverlayWindowController: NSObject {
                     withAnimation(.easeOut(duration: 0.18)) {
                         self.state.isChromeVisible = inside
                     }
-                    self.applyChromeVisibility(isVisible: inside)
                 }
             )
         )
+        // 标题栏透明，工具栏和字幕统一按整个窗口尺寸排版。
+        host.safeAreaRegions = []
         host.frame = NSRect(origin: .zero, size: rect.size)
         host.autoresizingMask = [.width, .height]
         panel.contentView = host
 
         installKeyWindowObservers(for: panel)
 
-        // Drive panel-level background color from state. The NSPanel's
-        // backing store paints the area behind the SwiftUI content view,
-        // which is precisely what we want — and it stays out of the
-        // SwiftUI NSView tree so AppKit stops complaining about
-        // "unknown subviews" inserted below the hosting view.
-        panel.backgroundColor = NSColor.black.withAlphaComponent(state.bgOpacity)
-        bgObserver = state.$bgOpacity
-            .receive(on: DispatchQueue.main)
-            .sink { [weak panel] value in
-                panel?.backgroundColor = NSColor.black.withAlphaComponent(value)
+        func paint(_ panel: NSPanel, _ state: OverlayState) {
+            panel.backgroundColor = state.panelColor
+            panel.hasShadow = state.bgOpacity > 0
+            for button: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+                panel.standardWindowButton(button)?.isHidden = state.bgOpacity == 0 && !state.isChromeVisible
             }
+        }
+        paint(panel, state)
+        Publishers.CombineLatest4(state.$bgOpacity, state.$style, state.$customColor, state.$isChromeVisible)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak panel, weak state] _ in
+                if let panel, let state { paint(panel, state) }
+            }.store(in: &observers)
+
+        // 仅切换停靠位置时移动窗口。调整字号或切换阅读模式保留手动尺寸。
+        state.$reading.map(\.placement).removeDuplicates().dropFirst()
+            .sink { [weak panel, weak state] placement in
+                guard let panel, let state, let visible = panel.screen?.visibleFrame else { return }
+                let frame = Self.overlayRect(config: .defaults, visible: visible,
+                                             fontSize: state.transFontSize, placement: placement)
+                panel.setFrame(frame, display: true)
+            }.store(in: &observers)
 
         self.panel = panel
-        applyChromeVisibility(isVisible: false)
         panel.orderFrontRegardless()
         panel.makeKey()
     }
 
     func close() {
-        bgObserver?.cancel()
-        bgObserver = nil
+        langConfig.flushPendingChanges()
+        observers.removeAll()
         panel?.close()
         panel = nil
     }
@@ -116,15 +128,25 @@ final class OverlayWindowController: NSObject {
         throw OverlayWindowError.noScreenAvailable
     }
 
-    private func makeOverlayRect(config: OverlayConfig, on screen: NSScreen) -> NSRect {
-        let visible = screen.visibleFrame
-        // 宽度沿用 --w 百分比（窗体可以很宽，让字幕横排）
-        let width = max(visible.width * config.wPct / 100, Palette.minWindowWidth)
-        // 高度不取 --h 百分比——开窗时用默认高度（比最小高度大，能同时放下 HUD
-        // 与一行 committed 字幕）。用户仍可拖窗口边缘缩小到 `minWindowHeight`。
-        let height = max(Palette.minWindowHeight, Palette.defaultWindowHeight)
-        let x = visible.origin.x + visible.width * config.xPct / 100
-        let y = visible.origin.y + visible.height * config.yPct / 100
+    static func overlayRect(config: OverlayConfig, visible: NSRect, fontSize: CGFloat,
+                            placement: ReadingPreferences.Placement = .corner) -> NSRect {
+        if placement == .corner && !config.explicitGeometry {
+            let gutter = min(18, max(0, (visible.width - Palette.minWidth) / 2),
+                             max(0, (visible.height - Palette.minHeight) / 2))
+            let width = min(visible.width - 2 * gutter, max(460, min(540, visible.width * 0.34)))
+            let height = min(visible.height - 2 * gutter, max(264, min(560, visible.height * 0.49)))
+            return NSRect(x: visible.maxX - width - gutter, y: visible.maxY - height - gutter,
+                          width: width, height: height).integral
+        }
+
+        let width = min(visible.width, max(Palette.minWidth, visible.width * config.wPct / 100))
+        // 小屏留出视频画面，大字号给双语多留一行。显式 --h 优先。
+        let preferred = Palette.defaultWindowHeight + max(0, fontSize - 32) * 3
+        let autoHeight = min(preferred, max(156, visible.height * 0.30))
+        let requested = config.hPct.map { visible.height * $0 / 100 } ?? autoHeight
+        let height = min(visible.height, max(Palette.minHeight, requested))
+        let x = min(visible.maxX - width, visible.minX + visible.width * config.xPct / 100)
+        let y = min(visible.maxY - height, visible.minY + visible.height * config.yPct / 100)
         return NSRect(x: x, y: y, width: width, height: height)
     }
 
@@ -143,7 +165,7 @@ final class OverlayWindowController: NSObject {
 
         panel.isFloatingPanel = true
         panel.tabbingMode = .disallowed
-        panel.backgroundColor = NSColor(white: 0, alpha: 0.001)
+        panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
@@ -221,14 +243,6 @@ final class OverlayWindowController: NSObject {
         // didResize, which fought with AppKit's own resize logic when
         // the user dragged the top edge. AppKit's enforcement is good
         // enough on macOS 26.)
-    }
-
-    private func applyChromeVisibility(isVisible: Bool) {
-        // macOS 26 traffic-light buttons (close / miniaturize / zoom) are
-        // system-level chrome — they must remain clickable at all times
-        // so the user can quit, minimize, or fullscreen the panel even
-        // when the HUD itself is hidden. Only the SwiftUI HUD chrome
-        // (HUDBar + StatusChips) reacts to hover; see `HUDView`.
     }
 }
 

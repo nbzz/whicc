@@ -68,7 +68,7 @@ cp -R "$INPUT_APP" "$STAGING_DIR/staging/$APP_NAME"
 ln -s /Applications "$STAGING_DIR/staging/Applications"
 
 # ---- Create read-write dmg ----
-# -size 700m: whicc.app is ~566 MB (Python venv with mlx/numpy/scipy
+# -size 700m: whicc.app is ~566 MB (Python venv with torch/numpy
 # accounts for ~480 MB). 700m leaves ~25% headroom for future growth.
 # HFS+ + journaled (-c c=64,a=16,e=16) is the most universally mountable.
 # Default format is UDRW when creating from -size alone; UDRW is the

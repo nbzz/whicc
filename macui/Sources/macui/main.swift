@@ -9,16 +9,17 @@ struct OverlayConfig {
     let xPct: Double
     let yPct: Double
     let wPct: Double
-    let hPct: Double
+    let hPct: Double?
+    var explicitGeometry = false
 
     static let defaults = Self(
         eventsPath: "",
         transEventsPath: nil,
-        glossaryDir: AppPaths.srcDir,
+        glossaryDir: AppPaths.glossaryDir,
         xPct: 15,
         yPct: 1,
         wPct: 70,
-        hPct: 13
+        hPct: nil
     )
 }
 
@@ -100,7 +101,8 @@ func parseConfig(from args: [String]) throws -> OverlayConfig {
         eventsPath: eventsPath,
         transEventsPath: transEventsPath,
         glossaryDir: glossaryDir,
-        xPct: x, yPct: y, wPct: w, hPct: h
+        xPct: x, yPct: y, wPct: w, hPct: h,
+        explicitGeometry: args.contains { ["--x", "--y", "--w", "--h"].contains($0) }
     )
 }
 
@@ -193,9 +195,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 //   带翻译)。apply() 里 case "partial"/"final"/"status" 分支
                 //   是为历史 ASR 兼容留的 dead code,当前 args 下走不到。
                 // - transEventsPath = events.jsonl → watcher B → applyTranscription()
-                //   ASR-only fast path:partial 写 draftSourceText、status 触发
-                //   状态更新。final 事件不 commit,由 translate_stream 消费后
-                //   通过 translation_final 走 apply() 提交带翻译的 caption。
+                //   同一句的识别和翻译按 source_key 更新同一行。
+                //   识别 final 锁定原文，翻译 final 锁定整句。
                 //
                 // 为什么 positional 是 translation_events.jsonl?
                 // banner 工作依赖 watcher A 看到 init-* pings,而 init-*
@@ -204,8 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // init-* pings。如果 positional 是 events.jsonl,
                 // banner 永远不工作。
                 args = [args[0], transFile, "--trans", eventsFile,
-                        "--glossary", AppPaths.srcDir,
-                        "--x", "15", "--y", "1", "--w", "70", "--h", "13"]
+                        "--glossary", AppPaths.glossaryDir]
             }
             let config = try parseConfig(from: args)
 
@@ -246,82 +246,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 langConfig?.setLang(langId)
             }
 
-            // ---- 后台跑重活 ----
-            // BackendLauncher(spawn 4 个 Python 后端 + waitForASRReady 最长
-            // 10s 的日志轮询)整体搬到后台队列 — 启动期间主线程不再被阻塞,
-            // banner/窗口全程可交互。UI 更新(stage/polling/watcher/pings)
-            // hop 回主线程。
-            //
-            // 时序约束(必须保序,乱序 banner 就不工作):
-            //   1. launchBackendsIfNeeded  — 创建 jsonl 占位文件 + spawn +
-            //      等 ASR ready + 准备 ping 文案(不写文件)
-            //   2. EventWatcher.start      — seek 到 jsonl 文件尾
-            //   3. appendStartupPings      — append 4 条 init pings,
-            //      DispatchSource 立刻触发 → banner "准备就绪 · X.XXs"
-            //      → 1.8s 后 auto-dismiss
-            //   提前写 pings 会被 2 的 seek 跳过 — 详见 appendStartupPings 注释。
-            // 整条链在同一个 BG 闭包里串行执行,天然保序。
-            //
-            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak state] in
-                Self.advanceStage(.launchingBackends, state: state)
-                BackendLauncher.launchBackendsIfNeeded()
-                Self.advanceStage(.scanningModels, state: state)
-
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    glossaryState.startPolling()
-                    eventAgentState.startPolling()
-                    modelState.startPolling()
-                    let downloadState = ModelDownloadState()
-                    downloadState.startPolling()
-                    self.downloadState = downloadState
+            // 在启动后端前定位文件尾，避免模型加载期间错过首句或启动错误。
+            watcher = EventWatcher(path: config.eventsPath) { [weak self] event in
+                self?.state.apply(event)
+            }
+            watcher?.start()
+            if let transPath = config.transEventsPath {
+                transWatcher = EventWatcher(path: transPath) { [weak self] event in
+                    self?.state.applyTranscription(event)
                 }
-
-                // banner 切到 listening。init pings 到达后 OverlayState
-                // .applyStartupPing 再翻 "准备就绪"。
-                Self.advanceStage(.listening, state: state)
-
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    // JSONL watchers — 在 launchBackends 之后启动:占位
-                    // jsonl 已创建,start() 一次成功并 seek 到文件尾。
-                    let watcher = EventWatcher(path: config.eventsPath) { [weak self] event in
-                        self?.state.apply(event)
-                    }
-                    watcher.start()
-                    self.watcher = watcher
-
-                    if let transPath = config.transEventsPath {
-                        let transWatcher = EventWatcher(path: transPath) { [weak self] event in
-                            self?.state.applyTranscription(event)
-                        }
-                        transWatcher.start()
-                        self.transWatcher = transWatcher
-                    }
-
-                    // EventWatcher 已经在文件尾,append 4 条 banner-shape
-                    // init pings → DispatchSource 立刻触发。
+                transWatcher?.start()
+            }
+            state.startupSummary?.stage = .launchingBackends
+            Task { @MainActor [weak self] in
+                await Task.detached(priority: .userInitiated) {
+                    BackendLauncher.launchBackendsIfNeeded()
+                }.value
+                guard let self else { return }
+                state.startupSummary?.stage = .scanningModels
+                glossaryState.startPolling()
+                eventAgentState.startPolling()
+                modelState.startPolling()
+                let downloads = ModelDownloadState()
+                downloads.startPolling()
+                downloadState = downloads
+                state.startupSummary?.stage = .listening
+                if AppPaths.isBundledApp && state.startupBannerVisible {
                     BackendLauncher.appendStartupPings(afterLaunch: true)
+                } else {
+                    state.dismissStartupBanner(animated: false)
                 }
             }
-
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
             NSApp.terminate(nil)
         }
-    }
-
-    /// 更新启动 banner stage(hop 主线程)并让**调用线程**至少停留 0.5s,
-    /// 用户能看清 banner 进度文本切换。nonisolated static — 从 BG 启动链
-    /// 调用,sleep 落在 BG 队列,不阻塞主线程。
-    nonisolated private static func advanceStage(_ next: StartupStage, state: OverlayState?) {
-        let lastChange = Date()
-        DispatchQueue.main.async { [weak state] in
-            state?.startupSummary?.stage = next
-        }
-        let elapsed = Date().timeIntervalSince(lastChange)
-        let remaining = 0.5 - elapsed
-        if remaining > 0 { Thread.sleep(forTimeInterval: remaining) }
     }
 
     // MARK: - Settings window

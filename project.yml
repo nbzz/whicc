@@ -60,6 +60,13 @@ targets:
     # codesign 看到 .app/Contents/MacOS/whicc 没签名会拒签
     preBuildScripts:
       - name: "Embed Python Backend"
+        # 每次构建同步资源。声明输出，让 Xcode 在仅改 Python 时也重新签名。
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/src"
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/venv"
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/bin/audiotee"
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AppIcon.icns"
         script: |
           set -euo pipefail
           APP_BIN="${BUILT_PRODUCTS_DIR}/${EXECUTABLE_NAME}.app"
@@ -76,46 +83,19 @@ targets:
             echo "       See DEVELOPMENT.md 一次性 setup." >&2
             exit 1
           fi
-          # venv/: bin/ + lib/pythonX.Y/(stdlib + site-packages)
-          # 顺序:先建 lib/pythonX.Y/ 目录,拷 stdlib 进去,再拷 site-packages
-          # (不能用 cp -R lib/python3.13/* 简单合并,会丢 stdlib 内的子目录如 encodings/)
-          cp -R "${VENV_DIR}/bin" "${RES}/venv/"
-          if [ -d "${VENV_DIR}/lib" ]; then
-            for pyver in "${VENV_DIR}/lib"/*; do
-              if [ -d "${pyver}/site-packages" ]; then
-                base=$(basename "${pyver}")
-                TARGET="${RES}/venv/lib/${base}"
-                mkdir -p "${TARGET}"
-                # 拷 lib/pythonX.Y 下所有内容 (除了 site-packages) 到 .app
-                # 用 rsync 如有,否则用 cp -R 排除
-                if command -v rsync >/dev/null 2>&1; then
-                  rsync -a --exclude='site-packages' "${pyver}/" "${TARGET}/"
-                else
-                  # cp -R lib/pythonX.Y/Contents.json . → 临时中转
-                  # macOS cp 不支持 --exclude,得手写 find
-                  (cd "${pyver}" && find . -mindepth 1 -maxdepth 1 \
-                      ! -name site-packages -exec cp -R "{}" "${TARGET}/" \;)
-                fi
-                # 追加 site-packages 内容
-                cp -R "${pyver}/site-packages/." "${TARGET}/site-packages/"
-              fi
-            done
-          fi
-          # src/: Python 后端源码
-          if [ -d "${PROJECT_DIR}/src" ]; then
-            cp "${PROJECT_DIR}/src/"*.py "${RES}/src/" 2>/dev/null || true
-            cp "${PROJECT_DIR}/src/glossary.json" "${RES}/src/" 2>/dev/null || true
-          fi
-          # bin/: audiotee 二进制
-          if [ -f "${PROJECT_DIR}/bin/audiotee" ]; then
-            cp "${PROJECT_DIR}/bin/audiotee" "${RES}/bin/"
-          fi
-          # .app 内嵌的 python3 是个 symlink (python -> python3.13),codesign
-          # 可能会报 "not signed" —— 复制前 resolve 成真实 Mach-O
-          if [ -L "${RES}/venv/bin/python3" ]; then
-            rm "${RES}/venv/bin/python3"
-            cp "${RES}/venv/bin/python3.13" "${RES}/venv/bin/python3"
-          fi
+          # 每次同步，但只传输变化的文件。仅清理构建产物内的旧依赖。
+          test -x "${VENV_DIR}/bin/python3.13"
+          test -d "${VENV_DIR}/lib/python3.13/site-packages"
+          test -x "${PROJECT_DIR}/bin/audiotee"
+          mkdir -p "${RES}/venv/lib/python3.13"
+          rsync -a --delete --exclude=python3 "${VENV_DIR}/bin/" "${RES}/venv/bin/"
+          # 保留真实可执行文件，避免签名时将 python3 当作符号链接。
+          rsync -a "${VENV_DIR}/bin/python3.13" "${RES}/venv/bin/python3"
+          rsync -a --delete --delete-excluded --exclude=__pycache__ --exclude='*.pyc' \
+            "${VENV_DIR}/lib/python3.13/" "${RES}/venv/lib/python3.13/"
+          # 源码用内容校验，避免同大小、同秒修改未被同步。用户词库不随应用发布。
+          rsync -ac --delete --include='*.py' --exclude='*' "${PROJECT_DIR}/src/" "${RES}/src/"
+          rsync -a "${PROJECT_DIR}/bin/audiotee" "${RES}/bin/"
           echo "[embed] Done: $(du -sh "${APP_BIN}" | cut -f1) total"
           echo "[embed]   venv: $(du -sh "${RES}/venv" | cut -f1)"
           echo "[embed]   src:  $(du -sh "${RES}/src" | cut -f1)"
@@ -126,5 +106,3 @@ targets:
             cp "${PROJECT_DIR}/macui/Resources/AppIcon.icns" "${RES}/AppIcon.icns"
             echo "[embed]   icon: $(du -sh "${RES}/AppIcon.icns" | cut -f1)"
           fi
-        outputFiles:
-          - "$(BUILT_PRODUCTS_DIR)/$(EXECUTABLE_NAME).app/Contents/Resources/venv/.embed-marker"

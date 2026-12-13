@@ -194,7 +194,7 @@ jobs:
           echo "✓ embedded python3 is self-contained"
           BAD=0
           for lib in $(find "$APP/Contents/Resources/venv/lib" \
-                        \( -name "*.so" -o -name "*.dylib" \) -path "*mlx*"); do
+                        \( -name "*.so" -o -name "*.dylib" \) -path "*torch*"); do
             MINOS=$(otool -l "$lib" 2>/dev/null \
                     | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')
             case "$MINOS" in
@@ -202,7 +202,7 @@ jobs:
             esac
           done
           if [ "$BAD" != 0 ]; then exit 1; fi
-          echo "✓ mlx native libraries load on macOS 15"
+          echo "✓ torch native libraries load on macOS 15"
           # App binary itself must target 15.0
           MAIN_MINOS=$(otool -l "$APP/Contents/MacOS/whicc" \
                     | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')
@@ -214,7 +214,7 @@ jobs:
       # ditto .app in → detach → convert to UDZO. Plain dmg layout
       # (no custom Finder window) keeps the script simple; users get
       # the standard mount → drag-to-Applications flow.
-      # -size 700m: whicc.app is ~566 MB (Python venv with mlx/numpy/scipy).
+      # -size 700m: whicc.app is ~566 MB (Python venv with torch/numpy).
       # Tag name is the version, e.g. v0.1.1 → "0.1.1".
       - name: Build .dmg
         run: |

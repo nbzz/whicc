@@ -66,8 +66,9 @@ jobs:
       # /Library/Frameworks/Python.framework/...)都会让内嵌 python3
       # dyld 链接一条用户机上不存在的绝对路径 → 后端全灭无字幕。
       # 见 DEVELOPMENT.md "一次性 setup" 与其中的 ⚠️ 警告。
-      # 另外:在 macos-15 runner 上 pip 会选 macosx_15_0_arm64 的 mlx
-      # wheel,保证产物能跑在 macOS 15(有 build 后校验步骤兜底)。
+      # 另外:在 macos-15 runner 上 pip 选 macosx_15_0_arm64 wheel (兼容 torch)。
+      # 见下方 "Verify embedded Python is self-contained + macOS 15 compatible"
+      # 校验步骤兜底。
       - name: Setup standalone Python 3.13 (self-contained)
         run: |
           curl -sL -o /tmp/cpython-standalone.tar.gz \
@@ -78,6 +79,11 @@ jobs:
           cp -R /tmp/python-standalone/python/* venv-standalone/
           ./venv-standalone/bin/python3.13 -m ensurepip
           ./venv-standalone/bin/pip install --no-cache-dir -r requirements.txt
+
+      - name: Run offline caption tests
+        run: |
+          ./venv-standalone/bin/python3 -m unittest discover -s tools
+          swift test --package-path macui
 
       # ---- xcodegen: regenerate whicc.xcodeproj from project.yml ----
       # .xcodeproj is .gitignored (each dev regenerates locally), so CI runs
@@ -108,6 +114,8 @@ jobs:
         run: |
           set -euo pipefail
           APP=build/Build/Products/Release/whicc.app
+          codesign --verify --strict "$APP"
+          for script in src/*.py; do cmp "$script" "$APP/Contents/Resources/$script"; done
           PY="$APP/Contents/Resources/venv/bin/python3"
           test -f "$PY" || { echo "✗ embedded python3 missing"; exit 1; }
           if otool -L "$PY" | grep -E "/Library/Frameworks/Python|/opt/homebrew"; then
@@ -117,7 +125,7 @@ jobs:
           echo "✓ embedded python3 is self-contained"
           BAD=0
           for lib in $(find "$APP/Contents/Resources/venv/lib" \
-                        \( -name "*.so" -o -name "*.dylib" \) -path "*mlx*"); do
+                        \( -name "*.so" -o -name "*.dylib" \) -path "*torch*"); do
             MINOS=$(otool -l "$lib" 2>/dev/null \
                     | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')
             case "$MINOS" in
@@ -125,7 +133,7 @@ jobs:
             esac
           done
           if [ "$BAD" != 0 ]; then exit 1; fi
-          echo "✓ mlx native libraries load on macOS 15"
+          echo "✓ torch native libraries load on macOS 15"
 
       # ---- i18n lint: every .lproj/Localizable.strings must parse ----
       # Catches: missing semicolons, broken quotes, encoding issues. The
@@ -147,7 +155,7 @@ jobs:
           import re, pathlib, sys
 
           strings_files = list(pathlib.Path("macui/Sources/macui/Resources").glob("*.lproj/Localizable.strings"))
-          src_files = list(pathlib.Path("macui/Sources/macui").rglob("*.swift"))
+          swift_source = "\n".join(p.read_text() for p in pathlib.Path("macui/Sources/macui").rglob("*.swift"))
 
           def parse_keys(path):
               keys = []
@@ -182,7 +190,7 @@ jobs:
                       continue
                   if format_key_re.search(k):
                       continue
-                  if not any(k in sf.read_text() for sf in src_files):
+                  if k not in swift_source:
                       errors.append(f"{sf.name}: orphan key {k!r} (not in source)")
 
           if errors:

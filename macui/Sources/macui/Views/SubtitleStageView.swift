@@ -1,198 +1,139 @@
 import SwiftUI
 
-/// Owns the vertical layout of the subtitle region:
-///
-///     ┌──────────────────────────────┐
-///     │      history (scrollable)    │  ← optional
-///     │                              │
-///     │     committed caption        │  ← large
-///     │     draft caption (stream)   │  ← smaller
-///     └──────────────────────────────┘
-///
-/// Honors `Palette.historyMinVisible` / `Palette.sourceMinVisible` so
-/// the layout adapts gracefully to short windows.
-///
-/// `Equatable` + the `.equatable()` modifier below mean this view
-/// only re-renders when one of the subtitle fields actually
-/// changes. `OverlayState` has ~20 `@Published` fields; without
-/// this gate, toggling `isWindowActive` or `isChromeVisible` would
-/// trigger a full layout pass on the subtitle stage and nudge the
-/// baseline 1-2px under the user's mouse during drag-select.
-struct SubtitleStageView: View, Equatable {
-    let committed: OverlayCaption?
-    let draftSourceText: String?
-    let draftTranslatedText: String?
-    let draftStablePrefixLen: Int
-    let history: [OverlayCaption]
+/// 只在窗口、字体或用户偏好改变时重新分配空间。先保正文，再分给原文、预览和历史。
+struct CaptionLayout {
+    let columnWidth: CGFloat
+    let translationSize: CGFloat
+    let sourceSize: CGFloat
+    let translationLines: Int
+    let sourceLines: Int
+    let previewHeight: CGFloat
+    let historyHeight: CGFloat
+    let bodyHeight: CGFloat
+
+    init(size: CGSize, translation: CGFloat, source: CGFloat, showSource: Bool,
+         font: SubtitleFont = .rounded) {
+        let width = max(1, size.width - 2 * Palette.subtitleHPadding)
+        let inner = max(0, size.height - 2 * Palette.subtitleVPadding)
+        // 即使鼠标移出也保留一行操作空间，标题栏按钮不挡字，移入时不挤动字幕。
+        let room = max(0, inner - 30)
+        let ratio = font.lineHeightRatio
+        let preferred = min(translation, max(18, floor(width / 12)))
+        var primary = min(preferred, max(12, floor(room / ratio)))
+        var secondary = min(source, max(12, floor(width / 19)))
+        let gap: CGFloat = 4
+        // 矮窗允许双语字号同时缩小一档。再矮就只保留主行。
+        let scale = min(1, (room - gap - 1) / ((primary + secondary) * ratio))
+        if showSource && scale >= 0.76 && scale < 1 {
+            primary = max(12, floor(primary * scale))
+            secondary = max(9, floor(secondary * scale))
+        }
+        translationSize = primary
+        sourceSize = secondary
+        columnWidth = min(size.width, max(640, primary * 28 + 2 * Palette.subtitleHPadding))
+        let line = ceil(primary * ratio)
+        let sub = ceil(secondary * ratio)
+        let bilingual = showSource && room >= line + sub + gap
+        let sourceBlock = bilingual ? sub + gap : 0
+        let narrow = width < primary * 20
+        let desired = narrow ? 3 : 2
+        let base = line * CGFloat(desired) + sourceBlock
+        let peek = sub + 12
+        previewHeight = bilingual && room >= base + peek ? peek : 0
+        let free = room - previewHeight - sourceBlock
+        let maxLines = min(5, desired + Int(max(0, room - base - peek - 75) / line))
+        translationLines = max(1, min(maxLines, Int(free / line)))
+        let extraSource = bilingual && free - CGFloat(translationLines) * line >= sub + (narrow ? 0 : 42)
+        sourceLines = bilingual ? (extraSource ? 2 : 1) : 0
+        bodyHeight = min(room, line * CGFloat(translationLines) + sourceBlock + (extraSource ? sub : 0))
+        historyHeight = max(0, inner - bodyHeight - previewHeight)
+    }
+
+    func headerInset(width: CGFloat, controls: Bool) -> CGFloat {
+        let trafficLights: CGFloat = width - columnWidth >= 2 * Palette.windowButtonsWidth ? 0 : 26
+        return controls ? 30 : trafficLights
+    }
+}
+
+struct SubtitleStageView: View {
+    let captions: CaptionTimeline
+    let controlsVisible: Bool
     let showSource: Bool
     let showHistory: Bool
     let bilingualLayout: BilingualLayout
-    let transFontSize: CGFloat
-    let srcFontSize: CGFloat
-    /// 已 resolved 的颜色——`state.resolvedAccent`，调用方负责在
-    /// `style == .custom` 时把 `customColor` 传进来。
-    let accent: Color
+    let layout: CaptionLayout
+    let ink: CaptionInk
     let fontChoice: SubtitleFont
     let shadowStrong: Double
     let shadowSoft: Double
     let shadowStrongRadius: CGFloat
     let shadowSoftRadius: CGFloat
-    /// 用户在 Settings 调节外观时 = true，字幕区显示项目简介作为视觉
+    /// 用户在 Settings 调节外观时 = true，字幕区显示双语样例作为视觉
     /// 参考；其他时候字幕区干净（即使没真实字幕也不显示占位）。
     let showIdlePreview: Bool
-    /// Top inset reserved for the HUD plate (measured upstream). The
-    /// stage leaves this region empty so subtitle glyphs don't slide
-    /// under the HUD.
-    let hudHeight: CGFloat
-
-    static func == (lhs: SubtitleStageView, rhs: SubtitleStageView) -> Bool {
-        lhs.committed?.id == rhs.committed?.id
-            && lhs.committed?.sourceText == rhs.committed?.sourceText
-            && lhs.committed?.translatedText == rhs.committed?.translatedText
-            && lhs.draftSourceText == rhs.draftSourceText
-            && lhs.draftTranslatedText == rhs.draftTranslatedText
-            && lhs.draftStablePrefixLen == rhs.draftStablePrefixLen
-            && lhs.history.map(\.id) == rhs.history.map(\.id)
-            && lhs.showSource == rhs.showSource
-            && lhs.showHistory == rhs.showHistory
-            && lhs.bilingualLayout == rhs.bilingualLayout
-            && lhs.transFontSize == rhs.transFontSize
-            && lhs.srcFontSize == rhs.srcFontSize
-            && lhs.accent == rhs.accent
-            && lhs.fontChoice == rhs.fontChoice
-            && lhs.shadowStrong == rhs.shadowStrong
-            && lhs.shadowSoft == rhs.shadowSoft
-            && lhs.shadowStrongRadius == rhs.shadowStrongRadius
-            && lhs.shadowSoftRadius == rhs.shadowSoftRadius
-            && lhs.showIdlePreview == rhs.showIdlePreview
-            && lhs.hudHeight == rhs.hudHeight
-    }
+    @Environment(\.multilineTextAlignment) private var alignment
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geo in
-            let availableH = geo.size.height
-            let contentH = max(0, availableH - hudHeight)
-            let showHistoryNow = showHistory
-                && !history.isEmpty
-                && contentH >= Palette.historyMinVisible
-            let historyMaxH: CGFloat = showHistoryNow
-                ? min(max((contentH - 140) * 1, 40), Palette.historyMaxHeight)
-                : 0
-
+            let inset = layout.headerInset(width: geo.size.width, controls: controlsVisible)
+            let history = captions.archive
+            let current = captions.current ?? (showIdlePreview ? Self.idlePreviewCaption() : nil)
             VStack(spacing: 0) {
-                // HUD plate sits on top of the stage (see ContentView's
-                // .overlay(alignment: .top)). Reserve its measured
-                // height so subtitle glyphs never slide underneath.
-                Color.clear.frame(height: hudHeight)
-
-                if showHistoryNow {
-                    HistorySection(
-                        history: history,
-                        accent: accent,
-                        maxHeight: historyMaxH,
-                        bilingualLayout: bilingualLayout,
-                        showSource: showSource,
-                        srcFontSize: srcFontSize,
-                        transFontSize: transFontSize,
-                        fontChoice: fontChoice
-                    )
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                if showHistory && !history.isEmpty {
+                    GeometryReader { remaining in
+                        let available = remaining.size.height - inset - 12
+                        if available >= 32 {
+                            HistorySection(
+                                history: history, ink: ink,
+                                maxHeight: available, bilingualLayout: bilingualLayout,
+                                showSource: showSource, srcFontSize: layout.sourceSize,
+                                transFontSize: layout.translationSize, fontChoice: fontChoice
+                            )
+                            .equatable()
+                            .padding(.top, inset)
+                        }
+                    }
                 }
-
-                subtitleStage(availableH: availableH)
-                    .padding(.horizontal, Palette.subtitleHPadding)
+                if let current {
+                    SubtitleCaption(
+                        caption: current, ink: ink, showSource: showSource,
+                        srcFontSize: layout.sourceSize, transFontSize: layout.translationSize,
+                        bilingualLayout: bilingualLayout, fontChoice: fontChoice,
+                        shadowStrong: shadowStrong, shadowSoft: shadowSoft,
+                        shadowStrongRadius: shadowStrongRadius, shadowSoftRadius: shadowSoftRadius,
+                        translationLines: layout.translationLines, sourceLines: layout.sourceLines
+                    )
+                    .equatable()
+                    .id(current.id)
+                    .transition(.opacity)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: current.id)
+                    if layout.previewHeight > 0 {
+                        Color.clear.overlay(alignment: alignment == .center ? .center : .leading) {
+                            if let next = captions.preview, !next.sourceText.isEmpty {
+                                DraftSubtitle(source: next.sourceText, srcFontSize: layout.sourceSize,
+                                              ink: ink, fontChoice: fontChoice)
+                                    .equatable()
+                            }
+                        }
+                            .frame(height: layout.previewHeight)
+                            .layoutPriority(1)
+                    }
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .padding(.vertical, Palette.subtitleVPadding)
+            .frame(maxWidth: layout.columnWidth)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
     }
 
-    @ViewBuilder
-    private func subtitleStage(availableH: CGFloat) -> some View {
-        // contentH = availableH - hudHeight。hideDraft 决策:
-        //   < draftMinVisible → 隐藏 draft(避免刚露 1/4 行的"半截"状态)
-        //   ≥ draftMinVisible → 显示 draft + committed,各自 fit-content
-        //     (DraftSubtitle 内 lineLimit 截断,SwiftUI VStack 自然堆叠)
-        // 之前用 committedHeight upper-bound (~236pt) 减 contentH 算
-        // draftHeight,导致 contentH < 236 时 draft 永远不显示 — 已改。
-        let contentH = max(0, availableH - hudHeight)
-        let hideDraft = contentH < Palette.draftMinVisible
-        VStack(spacing: 0) {
-            // 没正式字幕时显示占位字幕——作为"参考信息"卡让用户看到
-            // 当前外观设置 (字体/字号/颜色/阴影) 的实时效果。
-            // 仅当 `showIdlePreview == true` 时显示（用户在 Settings 调
-            // 节外观 5 秒内），平时字幕区干净。
-            let displayedCaption: OverlayCaption? = committed
-                ?? (showIdlePreview ? Self.idlePreviewCaption() : nil)
-            if let cap = displayedCaption {
-                SubtitleCaption(
-                    caption: cap,
-                    accent: accent,
-                    showSource: showSource,
-                    srcFontSize: srcFontSize,
-                    transFontSize: transFontSize,
-                    bilingualLayout: bilingualLayout,
-                    fontChoice: fontChoice,
-                    shadowStrong: shadowStrong,
-                    shadowSoft: shadowSoft,
-                    shadowStrongRadius: shadowStrongRadius,
-                    shadowSoftRadius: shadowSoftRadius
-                )
-                    .frame(maxWidth: .infinity, alignment: .top)
-                    .id(cap.id)
-            }
-            if !hideDraft {
-                // 不给 draft 固定/最大 frame——让 DraftSubtitle 自己按内容
-                // 算 fit-content 大小（BilingualStack + lineLimit(2/3) 自然
-                // 截断，不会撑爆窗口）。之前两种尝试都有问题：
-                //   - .frame(height:) 给固定高度，BilingualStack 默认 .center
-                //     alignment 让 draft 内容在大框里上下漂移（窗口越大越靠下）
-                //   - .frame(maxHeight:, alignment: .top) 让 BilingualStack 两个
-                //     child 互相挤压，超 maxHeight 时后插入的 child 被压成 0 高
-                //     消失（用户报告：y=1 显示译文时 draft 原文高度变 y=0）
-                // fit-content 是 HIG 推荐方式：subtitles 自己按 lineLimit 算高度，
-                // 父 VStack 自然堆叠不挤压。
-                draftSlot
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .top)
-    }
-
-    @ViewBuilder
-    private var draftSlot: some View {
-        let hasSource = (draftSourceText?.isEmpty == false)
-            && draftSourceText != committed?.sourceText
-        let hasTrans = (draftTranslatedText?.isEmpty == false)
-        if hasSource || hasTrans {
-            DraftSubtitle(
-                source: draftSourceText ?? "",
-                translated: draftTranslatedText,
-                stablePrefixLen: draftStablePrefixLen,
-                srcFontSize: srcFontSize,
-                bilingualLayout: bilingualLayout,
-                showSource: showSource,
-                accent: accent,
-                fontChoice: fontChoice
-            )
-        } else {
-            Color.clear
-        }
-    }
-
-    /// 没正式字幕时显示的占位字幕。中文译位 + 英文源位（跟正常双语
-    /// 字幕布局一致），让用户看到当前外观 (字体/字号/颜色/阴影) 的
-    /// 实时效果——作为"调节外观时的视觉参考"。
-    ///
-    /// Source key 用 `idle-preview` 避开真实字幕 ID 命名空间，OverlayState
-    /// 收到 init- 这种 key 已经过滤了，但 idle- 也加一道保险：
-    /// history 写入路径不会跑这条（committed 是 nil）。
-    ///
-    /// 内容是项目简介，跟用户 GitHub 信息呼应——让没字幕的 idle 状态
-    /// 也传递"在做什么"的信息。
     static func idlePreviewCaption() -> OverlayCaption {
         OverlayCaption(
             id: "idle-preview",
-            sourceText: "@Cyberteng https://github.com/nbzz/whicc Transcribe all languages and Chinese dialects and translate to any language",
-            translatedText: "@Cyberteng https://github.com/nbzz/whicc 识别全球语言，翻译成各国语言",
+            sourceText: "You can read the translation while the speaker is still talking.",
+            translatedText: "说话的同时，你就能看到译文。",
             mode: "reset_full",
             translateMs: 0
         )

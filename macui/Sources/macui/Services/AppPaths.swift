@@ -48,7 +48,9 @@ enum AppPaths {
         if isBundledApp {
             return Bundle.main.bundlePath + "/" + embeddedPythonRelative
         }
-        return projectRoot + "/venv/bin/python"
+        let standalone = projectRoot + "/venv-standalone/bin/python3"
+        return FileManager.default.isExecutableFile(atPath: standalone)
+            ? standalone : projectRoot + "/venv/bin/python"
     }
 
     /// Python 源码目录 (whicc.py / translate_stream.py / glossary_refresher.py
@@ -60,9 +62,13 @@ enum AppPaths {
         return projectRoot + "/src"
     }
 
-    /// 术语表 JSON 路径 (whicc.py / BackendLauncher 都用 srcDir/glossary.json)
+    // 用户编辑的术语不能写入已签名的应用包。
+    static var glossaryDir: String {
+        isBundledApp ? NSHomeDirectory() + "/Library/Application Support/whicc/glossary" : srcDir
+    }
+
     static var glossaryPath: String {
-        srcDir + "/glossary.json"
+        glossaryDir + "/glossary.json"
     }
 
     /// 是否在 .app bundle 内运行。true → 打包模式
@@ -77,6 +83,10 @@ enum AppPaths {
     ///   - 用户在 whicc/macui 跑 swift run → cwd=whicc/macui → 上溯 = whicc
     ///   - XCode 跑 → 各种怪 cwd,兜底用硬编码
     static var projectRoot: String {
+        if let root = ProcessInfo.processInfo.environment["WHICC_ROOT"],
+           FileManager.default.fileExists(atPath: root + "/src/whicc.py") {
+            return root
+        }
         let cwd = FileManager.default.currentDirectoryPath
         // cwd 形如 /Users/.../whicc 时直接返回
         if cwd.hasSuffix("/whicc") || cwd.hasSuffix("/whicc/") {
@@ -92,7 +102,7 @@ enum AppPaths {
         // 上溯 3 层即到 whicc/ 根。
         let bundleURL = URL(fileURLWithPath: Bundle.main.bundlePath, isDirectory: true)
         var probe = bundleURL
-        for _ in 0..<4 {
+        for _ in 0..<6 {
             let candidate = probe.appendingPathComponent("src/whicc.py").path
             if FileManager.default.fileExists(atPath: candidate) {
                 return probe.path

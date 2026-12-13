@@ -10,5 +10,10 @@ let package = Package(
             name: "whicc-macui",
             path: "Sources/macui"
         ),
+        .testTarget(
+            name: "WhiccTests",
+            dependencies: ["whicc-macui"],
+            path: "Tests"
+        ),
     ]
 )

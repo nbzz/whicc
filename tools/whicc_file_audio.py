@@ -2,6 +2,7 @@
 """文件音频模拟器：替代 whicc-audio Swift 二进制，从 PCM 文件读取音频并写段文件"""
 import sys
 import os
+import re
 import signal
 import time
 
@@ -21,18 +22,22 @@ def main():
         sys.exit(1)
 
     file_size = os.path.getsize(pcm_path)
-    total_segs = file_size // SEG_BYTES
-    duration_sec = file_size / (SAMPLE_RATE * BYTES_PER_SAMPLE)
+    if file_size % BYTES_PER_SAMPLE:
+        sys.exit("输入不是完整的 float32 PCM")
+    total_segs = (file_size + SEG_BYTES - 1) // SEG_BYTES
 
     os.makedirs(SEG_DIR, exist_ok=True)
+    if os.path.samefile(os.path.dirname(os.path.abspath(pcm_path)), SEG_DIR) and re.fullmatch(
+            r"seg-\d{6,}\.pcm", os.path.basename(pcm_path)):
+        sys.exit("输入文件与输出段文件同名，请移出分段目录")
     for f in os.listdir(SEG_DIR):
-        if f.endswith(".pcm"):
+        if re.fullmatch(r"seg-\d{6,}\.pcm", f):
             try:
                 os.unlink(os.path.join(SEG_DIR, f))
             except OSError:
                 pass
 
-    print(f"whicc-audio: OK", file=sys.stderr, flush=True)
+    print("whicc-audio: OK", file=sys.stderr, flush=True)
 
     running = True
     def on_signal(sig, frame):
@@ -46,21 +51,16 @@ def main():
             if not running:
                 break
             data = f.read(SEG_BYTES)
-            if not data or len(data) < SEG_BYTES:
+            if not data:
                 break
             path = os.path.join(SEG_DIR, f"seg-{seg_idx:06d}.pcm")
-            with open(path, "wb") as out:
+            with open(path + ".tmp", "wb") as out:
                 out.write(data)
-            time.sleep(1)
+            os.replace(path + ".tmp", path)
+            if seg_idx + 1 < total_segs:
+                time.sleep(1)
+    # 消费端读取后删除段文件，投喂结束时可能还有音频未被识别。
 
-    # 清理
-    if os.path.isdir(SEG_DIR):
-        for f in os.listdir(SEG_DIR):
-            if f.endswith(".pcm"):
-                try:
-                    os.unlink(os.path.join(SEG_DIR, f))
-                except OSError:
-                    pass
 
 if __name__ == "__main__":
     main()

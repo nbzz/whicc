@@ -31,48 +31,40 @@ final class GlossaryState: ObservableObject {
     let controlPath: String
     let changesPath: String
 
-    private var pollThread: Thread?
+    private var pollTask: Task<Void, Never>?
     private var lastGlossaryMtime: TimeInterval = 0
+    private var eventExpiresAt: TimeInterval?
     private var lastEventGlossaryMtime: TimeInterval = 0
     private var lastChangesSize: UInt64 = 0
     private var lastControlMtime: TimeInterval = 0
 
-    init(glossaryDir: String) {
+    init(glossaryDir: String, eventDir: String = AppPaths.runDir) {
         self.glossaryPath = (glossaryDir as NSString).appendingPathComponent("glossary.json")
-        self.eventGlossaryPath = "\(AppPaths.runDir)/event_glossary.json"
+        self.eventGlossaryPath = "\(eventDir)/event_glossary.json"
         self.controlPath = (glossaryDir as NSString).appendingPathComponent("_glossary_control.json")
         self.changesPath = (glossaryDir as NSString).appendingPathComponent("_glossary_changes.jsonl")
     }
 
     // MARK: - Lifecycle
 
+    deinit { pollTask?.cancel() }
+
     func startPolling() {
+        guard pollTask == nil else { return }
         loadGlossary()
         loadControl()
         loadChanges(all: true)
-
-        let thread = Thread { [weak self] in
-            let timer = Timer(timeInterval: 3.0, repeats: true) { _ in
-                // poll() 是 @MainActor — Timer 闭包跑在 background runloop,
-                // 用 Task hop 回主线程。Swift 6 strict 下直接 capture self
-                // 编译错,先拷一份 weakSelf。
-                guard let weakSelf = self else { return }
-                Task { @MainActor in
-                    weakSelf.poll()
-                }
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                self?.poll()
             }
-            RunLoop.current.add(timer, forMode: .default)
-            RunLoop.current.run()
         }
-        thread.name = "GlossaryState.poll"
-        thread.qualityOfService = .utility
-        self.pollThread = thread
-        thread.start()
     }
 
     func stopPolling() {
-        pollThread?.cancel()
-        pollThread = nil
+        pollTask?.cancel()
+        pollTask = nil
     }
 
     // MARK: - Toggle
@@ -84,66 +76,64 @@ final class GlossaryState: ObservableObject {
 
     // MARK: - CRUD
 
-    func addEntry(zh: String, en: String) {
-        guard !zh.isEmpty, !en.isEmpty else { return }
-        var g = readGlossaryFile()
+    func addEntry(zh: String, en: String) -> Bool {
+        updateEntry(oldZh: nil, newZh: zh, newEn: en)
+    }
+
+    func updateEntry(oldZh: String?, newZh: String, newEn: String) -> Bool {
+        let zh = newZh.trimmingCharacters(in: .whitespacesAndNewlines)
+        let en = newEn.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !zh.isEmpty, !en.isEmpty, var g = readGlossaryFile() else { return false }
         var zh2en = g["zh2en"] as? [String: String] ?? [:]
         var en2zh = g["en2zh"] as? [String: String] ?? [:]
         var meta = g["_meta"] as? [String: Any] ?? [:]
 
-        if zh2en[zh] != nil { return }
+        // 两个方向都检查通过再替换，避免重命名失败时丢掉原词。
+        if zh != oldZh && zh2en[zh] != nil { return false }
+        if let owner = en2zh[en], owner != oldZh && owner != zh { return false }
+        var info: [String: Any] = [:]
+        if let oldZh {
+            guard let oldEn = zh2en.removeValue(forKey: oldZh) else { return false }
+            if en2zh[oldEn] == oldZh { en2zh.removeValue(forKey: oldEn) }
+            info = meta.removeValue(forKey: oldZh) as? [String: Any] ?? [:]
+        }
         zh2en[zh] = en
         en2zh[en] = zh
-        meta[zh] = [
-            "source": "manual",
-            "added": Self.nowStr(),
-            "last_used": Self.nowStr(),
-            "hits": 0,
-        ]
+        info["source"] = "manual"
+        info["added"] = info["added"] ?? Self.nowStr()
+        info["last_used"] = Self.nowStr()
+        info["hits"] = info["hits"] ?? 0
+        meta[zh] = info
         g["zh2en"] = zh2en
         g["en2zh"] = en2zh
         g["_meta"] = meta
-        writeGlossaryFile(g)
-        loadGlossary()
+        return writeGlossaryFile(g)
     }
 
-    func deleteEntry(zh: String) {
-        var g = readGlossaryFile()
-        var zh2en = g["zh2en"] as? [String: String] ?? [:]
+    func deleteEntry(zh: String) -> Bool {
+        guard var g = readGlossaryFile(),
+              var zh2en = g["zh2en"] as? [String: String],
+              let en = zh2en.removeValue(forKey: zh) else { return false }
         var en2zh = g["en2zh"] as? [String: String] ?? [:]
         var meta = g["_meta"] as? [String: Any] ?? [:]
-
-        if let en = zh2en.removeValue(forKey: zh) {
-            en2zh.removeValue(forKey: en)
-        }
+        if en2zh[en] == zh { en2zh.removeValue(forKey: en) }
         meta.removeValue(forKey: zh)
         g["zh2en"] = zh2en
         g["en2zh"] = en2zh
         g["_meta"] = meta
-        writeGlossaryFile(g)
-        loadGlossary()
+        return writeGlossaryFile(g)
     }
 
-    func updateEntry(oldZh: String, newZh: String, newEn: String) {
-        guard !newZh.isEmpty, !newEn.isEmpty else { return }
-        deleteEntry(zh: oldZh)
-        addEntry(zh: newZh, en: newEn)
-    }
-
-    func clearGlossary() {
-        let empty: [String: Any] = [
-            "en2zh": [:] as [String: String],
-            "zh2en": [:] as [String: String],
-            "_meta": [:] as [String: String],
-        ]
-        writeGlossaryFile(empty)
-        loadGlossary()
+    func clearGlossary() -> Bool {
+        guard var g = readGlossaryFile() else { return false }
+        for key in ["en2zh", "zh2en", "_meta"] { g[key] = [String: String]() }
+        return writeGlossaryFile(g)
     }
 
     // MARK: - Polling
 
     private func poll() {
-        var glossaryChanged = false
+        var glossaryChanged = eventExpiresAt.map { Date().timeIntervalSince1970 >= $0 } ?? false
         var controlChanged = false
         var changesChanged = false
 
@@ -175,7 +165,7 @@ final class GlossaryState: ObservableObject {
     }
 
     private func loadGlossary() {
-        let g = readGlossaryFile()
+        guard let g = readGlossaryFile() else { return }
         let zh2en = g["zh2en"] as? [String: String] ?? [:]
         let meta = g["_meta"] as? [String: Any] ?? [:]
 
@@ -208,10 +198,11 @@ final class GlossaryState: ObservableObject {
             seen.insert(zh)
         }
 
-        for (en, value) in eventEn2zh where !seen.contains(en) {
+        for (en, value) in eventEn2zh {
             let (zh, category, added) = parseEventEntry(value)
+            guard !zh.isEmpty, !seen.contains(zh) else { continue }
             list.append(GlossaryEntry(
-                id: "en:\(en)", zh: en, en: zh,
+                id: "en:\(en)", zh: zh, en: en,
                 source: "event", hits: 0,
                 added: added, category: category
             ))
@@ -222,8 +213,13 @@ final class GlossaryState: ObservableObject {
     }
 
     private func readEventGlossaryFile() -> [String: Any] {
+        eventExpiresAt = nil
         guard let data = FileManager.default.contents(atPath: eventGlossaryPath),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        if let expiry = obj["expires_at_epoch"] as? Double {
+            guard expiry > Date().timeIntervalSince1970 else { return [:] }
+            eventExpiresAt = expiry
+        }
         return obj
     }
 
@@ -282,15 +278,30 @@ final class GlossaryState: ObservableObject {
 
     // MARK: - File helpers
 
-    private func readGlossaryFile() -> [String: Any] {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: glossaryPath)),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
-        return obj
+    private func readGlossaryFile() -> [String: Any]? {
+        do {
+            let data = try Data(contentsOf: URL(fileURLWithPath: glossaryPath))
+            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  obj["zh2en"] == nil || obj["zh2en"] is [String: String],
+                  obj["en2zh"] == nil || obj["en2zh"] is [String: String],
+                  obj["_meta"] == nil || obj["_meta"] is [String: [String: Any]] else { return nil }
+            return obj
+        } catch CocoaError.fileReadNoSuchFile {
+            return [:]
+        } catch {
+            return nil
+        }
     }
 
-    private func writeGlossaryFile(_ dict: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) else { return }
-        try? data.write(to: URL(fileURLWithPath: glossaryPath), options: .atomic)
+    private func writeGlossaryFile(_ dict: [String: Any]) -> Bool {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: URL(fileURLWithPath: glossaryPath), options: .atomic)
+            loadGlossary()
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func fileMtime(_ path: String) -> TimeInterval? {

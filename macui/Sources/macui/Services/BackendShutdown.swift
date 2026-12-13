@@ -27,7 +27,10 @@ enum BackendShutdown {
     /// pkill 找不到 whicc.py (backend 没启动) 时返回 1,这里忽略。
     @discardableResult
     static func signalWhiccForAudioSwitch() -> Int32 {
-        return kill(pattern: "whicc.py", signal: 1)  // SIGHUP
+        if AppPaths.isBundledApp {
+            return BackendLauncher.signalASR()
+        }
+        return kill(pattern: #"(^|[[:space:]/])whicc\.py([[:space:]]|$)"#, signal: 1)
     }
 
     static func terminateLocalBackend() {

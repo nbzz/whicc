@@ -53,8 +53,7 @@ weights.
 
 | Model | HuggingFace ID | Source | License | Role |
 |---|---|---|---|---|
-| Qwen3-ASR-0.6B-4bit | `mlx-community/Qwen3-ASR-0.6B-4bit` | Alibaba (Qwen3) → MLX community port | Apache 2.0 (Qwen3 base) | Chinese ASR |
-| Nemotron 3.5 ASR Streaming 0.6B | `mlx-community/nemotron-3.5-asr-streaming-0.6b` | NVIDIA → MLX community port | NVIDIA Open Model License | English ASR |
+| Nemotron 3.5 ASR Streaming 0.6B | `nvidia/nemotron-3.5-asr-streaming-0.6b` | NVIDIA → HuggingFace original | NVIDIA Open Model License | Multilingual streaming ASR |
 | Hy-MT2-1.8B-GGUF / Hy-MT2-7B-GGUF | (loaded by user in LM Studio / vLLM) | Tencent | Tencent Model License (research/commercial OK) | Translation |
 
 Users are responsible for reviewing and complying with each model's license
@@ -68,7 +67,7 @@ All Python dependencies are pulled from PyPI at install time and governed by
 their own licenses. The pinned versions in [`requirements.txt`](requirements.txt)
 include:
 
-- `mlx`, `mlx-audio`, `mlx-metal`, `mlx-lm` (Apple) — Apache 2.0
+- `torch` (Apple Silicon MPS backend) — BSD-style license
 - `transformers`, `tokenizers`, `huggingface_hub`, `hf-xet` (HuggingFace) — Apache 2.0
 - `numpy` — BSD-3-Clause
 - `jieba` (Chinese word segmentation) — MIT

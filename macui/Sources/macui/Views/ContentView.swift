@@ -1,16 +1,5 @@
 import SwiftUI
 
-/// Reports the HUD plate's measured height up the view tree so
-/// `SubtitleStageView` can offset its top edge to avoid glyph
-/// overlap. Default 0 keeps things stable until the first measurement
-/// arrives.
-struct HUDHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 /// The root view hosted inside `NSHostingView` for the floating panel.
 /// Wires the subtitle stage, the top HUD, and a periodic status-expiry
 /// ticker.
@@ -22,36 +11,43 @@ struct ContentView: View {
     var onOpenSettings: () -> Void
     var onHoverChanged: (Bool) -> Void
 
-    // `style` is now owned by OverlayState (was @State here). The HUD's
-    // AccentSwatchGroup binds through `state.style` via this binding —
-    // tapping a swatch updates OverlayState directly, which is the
-    // single source of truth for subtitle rendering.
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         GeometryReader { geo in
+            let layout = CaptionLayout(
+                size: geo.size, translation: state.transFontSize, source: state.srcFontSize,
+                showSource: state.showSource && (langConfig.translationEnabled || state.showIdlePreview
+                    || state.captions.current?.translatedText.isEmpty == false),
+                font: state.fontChoice
+            )
+            let ink = CaptionInk(accent: state.resolvedAccent, opacity: state.bgOpacity,
+                                 custom: state.style == .custom,
+                                 increasedContrast: contrast == .increased || reduceTransparency)
             ZStack(alignment: .top) {
-                SubtitleStageView(
-                    committed: state.committed,
-                    draftSourceText: state.draftSourceText,
-                    draftTranslatedText: state.draftTranslatedText,
-                    draftStablePrefixLen: state.draftStablePrefixLen,
-                    history: state.history,
-                    showSource: state.showSource,
-                    showHistory: state.showHistory,
-                    bilingualLayout: state.bilingualLayout,
-                    transFontSize: state.transFontSize,
-                    srcFontSize: state.srcFontSize,
-                    accent: state.resolvedAccent,
-                    fontChoice: state.fontChoice,
-                    shadowStrong: state.strongShadowOpacity,
-                    shadowSoft: state.softShadowOpacity,
-                    shadowStrongRadius: state.strongShadowRadius,
-                    shadowSoftRadius: state.softShadowRadius,
-                    showIdlePreview: state.showIdlePreview,
-                    hudHeight: state.hudHeight
-                )
-                .equatable()
+                if let review = state.review {
+                    CaptionReview(captions: review, ink: ink, state: state)
+                } else if state.reading.mode == .article {
+                    TranslationArticle(state: state, ink: ink, translationEnabled: langConfig.translationEnabled)
+                } else {
+                    SubtitleStageView(
+                        captions: state.captions,
+                        controlsVisible: state.controlsVisible,
+                        showSource: state.showSource,
+                        showHistory: state.showHistory,
+                        bilingualLayout: state.bilingualLayout,
+                        layout: layout, ink: ink,
+                        fontChoice: state.fontChoice,
+                        shadowStrong: state.bgOpacity == 0 ? 0 : state.strongShadowOpacity,
+                        shadowSoft: state.bgOpacity == 0 ? 0 : state.softShadowOpacity,
+                        shadowStrongRadius: state.strongShadowRadius,
+                        shadowSoftRadius: state.softShadowRadius,
+                        showIdlePreview: state.showIdlePreview
+                    )
+                }
             }
+            .multilineTextAlignment(state.reading.textAlignment)
             // Startup banner and HUD both float on top of the subtitle area
             // instead of sitting in the ZStack. That way neither
             // participates in the subtitle's layout pass — the
@@ -69,46 +65,36 @@ struct ContentView: View {
                 HUDView(
                     state: state,
                     langConfig: langConfig,
-                    style: Binding(
-                        get: { state.style },
-                        set: { state.style = $0 }
-                    ),
+                    width: geo.size.width,
                     onOpenSettings: onOpenSettings
-                )
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear.preference(
-                            key: HUDHeightKey.self,
-                            value: proxy.size.height
-                        )
-                    }
                 )
             }
             .overlay(alignment: .top) {
-                if state.startupBannerVisible, let summary = state.startupSummary {
+                if let notice = state.notice, state.review == nil && !state.controlsVisible {
+                    Text(verbatim: notice)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.85), in: Capsule())
+                        .padding(.leading, Palette.windowButtonsWidth)
+                        .allowsHitTesting(false)
+                } else if state.startupBannerVisible, let summary = state.startupSummary {
                     StartupBanner(
                         summary: summary,
                         onDismiss: { state.dismissStartupBanner(animated: true) }
                     )
+                    .environment(\.colorScheme, .dark)
+                    .padding(.leading, Palette.windowButtonsWidth)
                     .frame(maxWidth: .infinity, alignment: .top)
                 }
-            }
-            .onPreferenceChange(HUDHeightKey.self) { height in
-                // Store on the state object so `SubtitleStageView`
-                // can read it on the next layout pass without
-                // re-rendering the root.
-                state.hudHeight = height
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // SwiftUI-native hover. Avoids inserting a custom NSView into
             // the NSPanel's view tree (which AppKit 26 now flags as
             // "unknown subview").
-            .onContinuousHover { phase in
-                switch phase {
-                case .active:   onHoverChanged(true)
-                case .ended:    onHoverChanged(false)
-                }
-            }
+            .onHover(perform: onHoverChanged)
         }
         // Status banner expires itself; we just tick it.
         .onReceive(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()) { _ in

@@ -18,6 +18,7 @@ final class EventAgentState: ObservableObject {
     private let agentPath: String
     private var timer: Timer?
     private var lastMtime: TimeInterval = 0
+    private var expiresAt: TimeInterval?
 
     init(outDir: String = AppPaths.runDir,
          srcDir: String = AppPaths.srcDir) {
@@ -26,6 +27,7 @@ final class EventAgentState: ObservableObject {
     }
 
     func startPolling() {
+        guard timer == nil else { return }
         loadState()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.loadState() }
@@ -43,10 +45,13 @@ final class EventAgentState: ObservableObject {
         status = "running"
         progress = "正在启动…"
         reason = ""
-        if !userHint.isEmpty {
-            var state = readStateFile()
-            state["user_hint"] = userHint
-            writeStateFile(state)
+        var state = readStateFile()
+        state["user_hint"] = userHint
+        state["status"] = "running"
+        state["progress"] = progress
+        guard writeStateFile(state) else {
+            reportFailure()
+            return
         }
         runAgent(args: [])
     }
@@ -58,13 +63,19 @@ final class EventAgentState: ObservableObject {
     }
 
     func dismiss() {
+        status = "running"
+        progress = ""
         runAgent(args: ["--clear"])
-        status = "idle"
-        eventName = ""
-        questionForUser = ""
     }
 
     // MARK: - Private
+
+    private func reportFailure() {
+        status = "no_match"
+        progress = ""
+        reason = String(localized: "事件操作失败，请重试。")
+        _ = writeStateFile(["status": status, "reason": reason])
+    }
 
     private func runAgent(args: [String]) {
         let process = Process()
@@ -75,16 +86,18 @@ final class EventAgentState: ObservableObject {
         process.arguments = [agentPath] + args
         process.qualityOfService = .utility
 
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             do {
                 try process.run()
                 process.waitUntilExit()
-                Task { @MainActor [weak self] in self?.loadState() }
-            } catch {
+                let success = process.terminationStatus == 0
                 Task { @MainActor [weak self] in
-                    self?.status = "no_match"
-                    self?.reason = "Agent 启动失败: \(error.localizedDescription)"
+                    guard let self else { return }
+                    self.loadState()
+                    if !success || self.status == "running" { self.reportFailure() }
                 }
+            } catch {
+                Task { @MainActor [weak self] in self?.reportFailure() }
             }
         }
     }
@@ -95,15 +108,21 @@ final class EventAgentState: ObservableObject {
         return json
     }
 
-    private func writeStateFile(_ dict: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: .prettyPrinted) else { return }
-        let tmp = statePath + ".tmp"
-        try? data.write(to: URL(fileURLWithPath: tmp))
-        try? FileManager.default.removeItem(atPath: statePath)
-        try? FileManager.default.moveItem(atPath: tmp, toPath: statePath)
+    private func writeStateFile(_ dict: [String: Any]) -> Bool {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: .prettyPrinted) else { return false }
+        return (try? data.write(to: URL(fileURLWithPath: statePath), options: .atomic)) != nil
+    }
+
+    private func expireIfNeeded() {
+        guard status == "applied", let expiresAt, Date().timeIntervalSince1970 >= expiresAt else { return }
+        status = "idle"
+        eventName = ""
+        questionForUser = ""
+        self.expiresAt = nil
     }
 
     private func loadState() {
+        defer { expireIfNeeded() }
         guard let data = FileManager.default.contents(atPath: statePath),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
 
@@ -114,11 +133,12 @@ final class EventAgentState: ObservableObject {
             lastMtime = mt
         }
 
+        expiresAt = json["expires_at_epoch"] as? Double
         status = json["status"] as? String ?? "idle"
         eventName = json["event_name"] as? String ?? ""
         eventType = json["event_type"] as? String ?? ""
         questionForUser = json["question_for_user"] as? String ?? ""
-        confidence = json["confidence"] as? Double ?? 0
+        confidence = min(1, max(0, json["confidence"] as? Double ?? 0))
         reason = json["reason"] as? String ?? ""
         progress = json["progress"] as? String ?? ""
     }

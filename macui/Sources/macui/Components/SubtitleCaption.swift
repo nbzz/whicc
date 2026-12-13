@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The committed subtitle — the most recent finalized line.
+/// 实时译文与定稿共用同一个文字视图，确认时只改变颜色。
 ///
 /// Honors `bilingualLayout` so the user can flip between translation-top
 /// and source-top without restarting. When `showSource` is off, the
@@ -13,10 +13,7 @@ import SwiftUI
 /// 1-2px under the user's mouse.
 struct SubtitleCaption: View, Equatable {
     let caption: OverlayCaption
-    /// 已 resolved 的颜色——`state.resolvedAccent`，调用方负责在
-    /// `style == .custom` 时把 `customColor` 传进来。组件本身不感知
-    /// OverlayStyle，避免每个组件都重复自定义色的 fallback 逻辑。
-    let accent: Color
+    let ink: CaptionInk
     let showSource: Bool
     let srcFontSize: CGFloat
     let transFontSize: CGFloat
@@ -27,19 +24,8 @@ struct SubtitleCaption: View, Equatable {
     let shadowStrongRadius: CGFloat
     let shadowSoftRadius: CGFloat
 
-    static func == (lhs: SubtitleCaption, rhs: SubtitleCaption) -> Bool {
-        lhs.caption == rhs.caption
-            && lhs.accent == rhs.accent
-            && lhs.showSource == rhs.showSource
-            && lhs.srcFontSize == rhs.srcFontSize
-            && lhs.transFontSize == rhs.transFontSize
-            && lhs.bilingualLayout == rhs.bilingualLayout
-            && lhs.fontChoice == rhs.fontChoice
-            && lhs.shadowStrong == rhs.shadowStrong
-            && lhs.shadowSoft == rhs.shadowSoft
-            && lhs.shadowStrongRadius == rhs.shadowStrongRadius
-            && lhs.shadowSoftRadius == rhs.shadowSoftRadius
-    }
+    let translationLines: Int
+    let sourceLines: Int
 
     var body: some View {
         BilingualStack(layout: bilingualLayout) {
@@ -47,49 +33,33 @@ struct SubtitleCaption: View, Equatable {
                 SubtitleText(
                     caption.translatedText,
                     font: fontChoice.font(size: transFontSize, weight: .bold),
-                    color: primaryColor,
-                    lineLimit: 4,
-                    shadowStrong: shadowStrong,
-                    shadowSoft: shadowSoft,
+                    color: ink.primary,
+                    lineLimit: translationLines,
+                    stablePrefix: caption.stableTranslation,
+                    streaming: !caption.isFinal,
+                    shadowStrong: ink.darkText ? 0 : shadowStrong,
+                    shadowSoft: ink.darkText ? 0 : shadowSoft,
                     shadowStrongRadius: shadowStrongRadius,
                     shadowSoftRadius: shadowSoftRadius
                 )
             }
         } source: {
-            if showSource, !caption.sourceText.isEmpty {
+            if caption.translatedText.isEmpty || (showSource && sourceLines > 0 && !caption.sourceText.isEmpty) {
                 SubtitleText(
                     caption.sourceText,
-                    font: fontChoice.font(size: srcFontSize, weight: .regular),
-                    color: sourceColor,
-                    lineLimit: 3,
-                    shadowStrong: shadowStrong,
-                    shadowSoft: shadowSoft,
+                    font: fontChoice.font(size: caption.translatedText.isEmpty ? transFontSize : srcFontSize,
+                                          weight: caption.translatedText.isEmpty ? .semibold : .regular),
+                    color: caption.translatedText.isEmpty ? ink.primary : ink.secondary,
+                    lineLimit: caption.translatedText.isEmpty ? translationLines : sourceLines,
+                    streaming: caption.translatedText.isEmpty && !caption.isFinal,
+                    shadowStrong: ink.darkText ? 0 : shadowStrong,
+                    shadowSoft: ink.darkText ? 0 : shadowSoft,
                     shadowStrongRadius: shadowStrongRadius,
                     shadowSoftRadius: shadowSoftRadius
                 )
             }
         }
         .padding(.horizontal, Palette.subtitleHPadding)
-        .padding(.top, 0)
-        .transition(.asymmetric(
-            insertion: .opacity.combined(with: .move(edge: .bottom)),
-            removal: .opacity
-                .combined(with: .move(edge: .top))
-                .combined(with: .scale(scale: 0.72))
-        ))
-    }
-
-    // MARK: Color policy
-//
-// The slider controls background opacity only; it must never change
-// the text color. The committed-caption text is the user-picked
-// accent. A second, lighter line is drawn for the source.
-
-    private var primaryColor: Color {
-        accent.opacity(0.96)
-    }
-    private var sourceColor: Color {
-        accent.opacity(0.58)
     }
 }
 
@@ -99,10 +69,13 @@ struct SubtitleCaption: View, Equatable {
 /// `Font` (built from `SubtitleFont`) so this view never has to
 /// know which typeface the user picked.
 struct SubtitleText: View {
+    @Environment(\.multilineTextAlignment) private var alignment
     let text: String
     let font: Font
     let color: Color
     let lineLimit: Int
+    let stablePrefix: String
+    let streaming: Bool
     let shadowStrong: Double
     let shadowSoft: Double
     let shadowStrongRadius: CGFloat
@@ -112,11 +85,15 @@ struct SubtitleText: View {
          font: Font,
          color: Color,
          lineLimit: Int,
+         stablePrefix: String = "",
+         streaming: Bool = false,
          shadowStrong: Double,
          shadowSoft: Double,
          shadowStrongRadius: CGFloat = Palette.textShadowRadius,
          shadowSoftRadius: CGFloat = Palette.textShadowSoftRadius) {
         self.text = text
+        self.stablePrefix = stablePrefix
+        self.streaming = streaming
         self.font = font
         self.color = color
         self.lineLimit = lineLimit
@@ -126,14 +103,35 @@ struct SubtitleText: View {
         self.shadowSoftRadius = shadowSoftRadius
     }
 
+    private var line: Text {
+        guard streaming else { return Text(verbatim: text).foregroundStyle(color) }
+        let soft = color.opacity(0.88)
+        guard !stablePrefix.isEmpty, text.hasPrefix(stablePrefix) else {
+            return Text(verbatim: text).foregroundStyle(soft)
+        }
+        let confirmed = Text(verbatim: stablePrefix).foregroundStyle(color)
+        let tail = Text(verbatim: String(text.dropFirst(stablePrefix.count))).foregroundStyle(soft)
+        return Text("\(confirmed)\(tail)")
+    }
+
     var body: some View {
-        Text(text)
+        Group {
+            if lineLimit == 1 {
+                line.lineLimit(1).truncationMode(.head)
+            } else {
+                // 多行 .head 只截最后一行，会跳过中间的话。按真实字体量出行高，
+                // 再从底部显示连续的最近几行，保留完整文本供选择。
+                line.lineLimit(lineLimit)
+                    .hidden()
+                    .accessibilityHidden(true)
+                    .overlay(alignment: alignment == .center ? .bottom : .bottomLeading) {
+                        line.fixedSize(horizontal: false, vertical: true)
+                    }
+                    .clipped()
+                    .contentShape(Rectangle())
+            }
+        }
             .font(font)
-            .foregroundColor(color)
-            .multilineTextAlignment(.center)
-            .lineLimit(lineLimit)
-            .minimumScaleFactor(0.82)
-            .frame(maxWidth: .infinity)
             .textSelection(.enabled)
             .shadow(color: .black.opacity(shadowStrong),
                     radius: shadowStrongRadius, x: 0, y: 6)

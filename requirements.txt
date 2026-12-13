@@ -1,4 +1,4 @@
-# whicc 生产依赖 (slim 版, 2026-06-29)
+# whicc 生产依赖 (slim 版, 2026-07-15)
 #
 # 装法:
 #   python3.13 -m venv venv
@@ -6,20 +6,20 @@
 #
 # 设计原则:
 # - 只装生产代码 (src/) 真正 import 的包 + 它们的间接依赖
-# - 排除 torch / accelerate / scipy / mlx-whisper (Nemotron ASR 间接拉的没用部分)
-# - mlx-lm 必需 (Nemotron ASR 内部用 KVCache, 跟 mlx-audio 共享)
-# - 验证通过: 0.62 GB (vs 全装 1.3 GB, 节省 ~700 MB / 53%)
+# - ASR 后端: PyTorch + HF transformers 跑 nvidia/nemotron-3.5-asr-streaming-0.6b
+#   (跟 stream_asr_eof_drain.py 同款路径)。
 #
 # package 删除历史 (为什么这些不在这里):
-# - mlx-whisper==0.4.3  - Whisper ASR 后端 2026-06-28 移除, 间接拉 torch/numba/llvmlite
-#                         - 只用 Nemotron + Qwen3 ASR 后端
-# - accelerate           - 训练框架, 推理不需要
-# - mlx-lm               - **保留** (Nemotron 用 KVCache)
-# - scipy                - mlx-audio 声明依赖但 Nemotron/Qwen3 路径 lazy 不 import
-#                         - 需要时再加回来 (TTS 路径才用)
-# - torch                - 本地翻译后端已删除, 统一走 HTTP (vLLM/LM Studio)
-# - transformers         - **保留** (mlx-lm AutoTokenizer 必需)
-# - typer / rich         - 未使用辅助包
+# - mlx-audio==0.4.4  - 2026-07-15 移除: 不是 nvidia 原版 Nemotron
+# - mlx==0.31.2        - mlx-audio 间接依赖, 跟着移除
+# - mlx-metal==0.31.2  - 同上
+# - mlx-lm==0.31.3     - Nemotron 改走 HF transformers, AutoTokenizer 直接从
+#                         transformers 拿, mlx-lm 不再必需
+# - mlx-whisper==0.4.3 - 2026-06-28 移除 (历史 Whisper 后端)
+# - accelerate          - 训练框架, 推理不需要
+# - sentencepiece       - 2026-07-15 移除: Nemotron 用 ParakeetTokenizer
+#                         (基于 tokenizers Rust 后端), 不走 sentencepiece
+# - typer / rich        - 未使用辅助包
 #
 # 间接依赖说明:
 # - fsspec / huggingface_hub / hf-xet / tqdm / regex / filelock / PyYAML /
@@ -28,23 +28,23 @@
 #   urllib3: huggingface_hub 异步下载的依赖
 # - httpx: **直接依赖** — translator_hy_mt2.py 的 keep-alive 连接池
 #   (2026-07-09 起,不再走 stdlib urllib.request;别当间接依赖删)
-# - mlx / mlx-metal: mlx-audio + mlx-lm 的运行时
 # - setuptools / wheel / pip: 基础工具,保留
 #
 # 验证方法:
 #   pip install -r requirements.txt --dry-run
-#   python -c "import mlx_audio.stt.models.nemotron_asr, jieba, sounddevice, huggingface_hub"
+#   python -c "import torch, transformers, jieba, sounddevice, huggingface_hub; from transformers import AutoModelForRNNT; print('OK')"
 
-# ASR + 推理 (Nemotron / Qwen3 后端)
-mlx==0.31.2
-mlx-audio==0.4.4
-mlx-metal==0.31.2
-mlx-lm==0.31.3
+# ASR + 推理 (PyTorch + HF transformers Nemotron)
+# macOS: torch 默认装 MPS 后端, 跑 nvidia Nemotron 主用 mps 后端 (CPU fallback)。
+torch==2.7.0
 numpy==2.4.1
 
-# Nemotron ASR 内部 KVCache + AutoTokenizer 必需
-transformers==5.12.1
+# Nemotron 模型 / processor / tokenizer (5.13+ 支持 nemotron3_5_asr model_type)
+transformers==5.13.1
 tokenizers==0.22.2
+
+# Nemotron streaming feature extractor 依赖 librosa (用于 mel 特征)
+librosa==0.11.0
 
 # 模型下载 (model_downloader.py + model_manager.py)
 huggingface_hub==1.19.0
@@ -70,9 +70,6 @@ jieba==0.42.1
 
 # 音频采集 (audio.py:MicSource, macOS 需要 brew install portaudio)
 sounddevice==0.5.5
-
-# sentencepiece (Qwen3 ASR + Nemotron tokenizer 用)
-sentencepiece==0.2.1
 
 # misc
 regex==2026.5.9

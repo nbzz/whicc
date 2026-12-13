@@ -63,8 +63,9 @@ def _now_iso() -> str:
 def _read_json(path: str) -> dict:
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+            obj = json.load(f)
+            return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
         return {}
 
 
@@ -82,27 +83,8 @@ def _write_json(path: str, data: dict):
 
 def load_recent_texts(n: int = SAMPLE_LINES) -> list[str]:
     """从 translation_events.jsonl 读取最近的 ASR source_text。"""
-    try:
-        with open(EVENTS_PATH, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-    except FileNotFoundError:
-        return []
-    sources = []
-    for line in reversed(lines):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            e = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if e.get("event_type") == "translation_final":
-            src = e.get("source_text", "").strip()
-            if src:
-                sources.append(src)
-            if len(sources) >= n:
-                break
-    return list(reversed(sources))
+    from glossary_refresher import load_events
+    return load_events(n, path=EVENTS_PATH)
 
 
 # ── Hermes Agent ─────────────────────────────────────────────────────────────
@@ -135,17 +117,8 @@ def _get_hermes_host() -> str:
     但实际不是。现在只读 — 用户没配就空,后续 _hermes_available() 检测
     到空直接返回 False 跳过 Hermes 调用。
     """
-    cfg_path = "/tmp/whicc-out/lang_config.json"
-    try:
-        if os.path.exists(cfg_path):
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-            host = (cfg.get("hermes_host") or "").strip()
-            if host:
-                return host
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        pass
-    return ""
+    host = _read_json(LANG_CONFIG_PATH).get("hermes_host")
+    return host.strip() if isinstance(host, str) else ""
 
 
 def _resolve_hermes_invoke() -> str:
@@ -294,15 +267,21 @@ def identify_event(state: dict) -> dict:
         return {"status": "no_match", "reason": "Hermes 不可达或返回空"}
 
     result = _parse_json_response(output)
-    if not result:
+    if not isinstance(result, dict) or not result:
         print(f"[event] 无法解析 Hermes 输出为 JSON: {output[:200]}", file=sys.stderr, flush=True)
         return {"status": "no_match", "reason": "无法解析 Hermes 输出"}
 
-    confidence = result.get("confidence", 0)
+    try:
+        raw = result.get("confidence")
+        confidence = float(raw)
+        if isinstance(raw, bool) or not 0 <= confidence <= 1:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        return {"status": "no_match", "reason": "置信度无效"}
     event_name = result.get("event_name", "")
     question = result.get("question_for_user", "")
 
-    if not event_name:
+    if not isinstance(event_name, str) or not event_name.strip():
         return {"status": "no_match", "reason": "未识别到事件"}
 
     if confidence >= 0.80:
@@ -399,10 +378,28 @@ def generate_glossary(event_name: str, event_type: str, recent_texts: list[str])
         return {}
 
     result = _parse_json_response(output)
-    if not result:
+    if not isinstance(result, dict) or not result:
         print(f"[event] 无法解析术语表 JSON: {output[:200]}", file=sys.stderr, flush=True)
         return {}
 
+    glossary = result.get("glossary", {})
+    scene = result.get("temp_scene_text", "")
+    if not isinstance(glossary, dict) or not isinstance(scene, str):
+        return {}
+    for key in ("zh2en", "en2zh"):
+        terms = glossary.get(key, {})
+        if not isinstance(terms, dict) or not all(
+            k.strip() and isinstance(v, str) and v.strip() for k, v in terms.items()
+        ):
+            return {}
+    if not (scene.strip() or glossary.get("zh2en") or glossary.get("en2zh")):
+        return {}
+    try:
+        ttl = int(result.get("ttl_sec", 7200))
+        datetime.datetime.now() + datetime.timedelta(seconds=ttl)
+    except (TypeError, ValueError, OverflowError):
+        ttl = 7200
+    result["ttl_sec"] = ttl if ttl > 0 else 7200
     return result
 
 
@@ -432,8 +429,10 @@ def apply_event(event_name: str, event_type: str, scene_text: str,
             "added": now_short,
         }
 
+    deadline = time.time() + ttl_sec
     # 写临时词库
     _write_json(GLOSSARY_PATH, {
+        "expires_at_epoch": deadline,
         "event_name": event_name,
         "applied_at": now_iso,
         "en2zh": enriched_en2zh,
@@ -441,7 +440,7 @@ def apply_event(event_name: str, event_type: str, scene_text: str,
     })
 
     # 写场景结果
-    expires_at = (datetime.datetime.now() + datetime.timedelta(seconds=ttl_sec)).isoformat()
+    expires_at = datetime.datetime.fromtimestamp(deadline, datetime.timezone.utc).isoformat()
     _write_json(SCENE_PATH, {
         "event_name": event_name,
         "event_type": event_type,
@@ -455,6 +454,7 @@ def apply_event(event_name: str, event_type: str, scene_text: str,
     zh_count = len(glossary.get("zh2en", {}))
     print(f"[event] 已应用: {event_name} (场景: {scene_text[:30]}..., 术语: en2zh={en_count}, zh2en={zh_count}, TTL={ttl_sec}s)",
           flush=True)
+    return deadline
 
 
 def clear_event():
@@ -465,28 +465,23 @@ def clear_event():
     # 清除场景
     _write_json(SCENE_PATH, {"status": "idle", "event_name": "", "temp_scene_text": ""})
 
-    # 恢复用户手填场景
-    lang_cfg = _read_json(LANG_CONFIG_PATH)
-    user_scene = lang_cfg.get("scene", "")
-
-    # 写回 lang_config.json 的 scene（translate_stream 会热重载）
-    lang_cfg["scene"] = user_scene
-    _write_json(LANG_CONFIG_PATH, lang_cfg)
-
-    print(f"[event] 已清除事件，恢复用户场景: '{user_scene}'", flush=True)
+    # translate_stream 监听场景文件，自动恢复用户场景，避免回写并覆盖用户配置。
+    _write_json(STATE_PATH, {"status": "idle", "updated_at": _now_iso()})
+    print("[event] 已清除事件", flush=True)
 
 
 # ── 主入口 ───────────────────────────────────────────────────────────────────
 
 def run_identify():
     """Phase 1: 识别事件。"""
-    state = _read_json(STATE_PATH)
+    previous = _read_json(STATE_PATH)
+    state = {key: previous[key] for key in ("user_hint", "window_title", "page_title", "page_url")
+             if isinstance(previous.get(key), str)}
     request_id = str(uuid.uuid4())[:8]
     now_iso = _now_iso()
 
     # 采集上下文
     recent_texts = load_recent_texts()
-    lang_cfg = _read_json(LANG_CONFIG_PATH)
 
     state["request_id"] = request_id
     state["updated_at"] = now_iso
@@ -559,7 +554,7 @@ def run_confirm():
     glossary = result.get("glossary", {})
     ttl_sec = result.get("ttl_sec", 7200)
 
-    apply_event(event_name, event_type, scene_text, glossary, ttl_sec)
+    state["expires_at_epoch"] = apply_event(event_name, event_type, scene_text, glossary, ttl_sec)
 
     # 更新 state
     state["status"] = "applied"

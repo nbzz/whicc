@@ -49,7 +49,7 @@ If you're studying abroad or in a foreign-language class, switch to microphone m
 ## ✨ Core features
 
 - **🛡️ Always-on translation safety net** — The subtitle is always on screen, never out of your mind. Not aiming for perfection — aiming for *always there*.
-- **🖥️ Local ASR, end-to-end** — Nemotron-3.5-ASR (non-Chinese) + Qwen3-ASR (Chinese) running on Apple Silicon via MLX. **Audio never leaves your machine**, no cloud transcription service required.
+- **🖥️ Local ASR, end-to-end** — Nemotron-3.5-ASR (multilingual, including Chinese and English) running on Apple Silicon via PyTorch and MPS. **Audio never leaves your machine**, no cloud transcription service required.
 - **🌐 Most languages covered** — The translation backend uses Tencent Hy-MT2, supporting dozens of languages in any combination (Chinese, English, Japanese, German, French, Spanish, Russian, Korean, Arabic, Portuguese, Italian, and more).
 - **🔌 You bring the translation model** — whicc doesn't ship a translation model. You install [LM Studio](https://lmstudio.ai/) and load a translation model (on this Mac, a Windows PC on your home network, or any machine with network access). The bigger the model, the better the translation.
 - **🪟 SwiftUI floating subtitle** — A floating panel that auto-hides when not focused and switches target/source layout on the fly. Liquid Glass on macOS 26, frosted material fallback on macOS 15.
@@ -62,7 +62,7 @@ If you're studying abroad or in a foreign-language class, switch to microphone m
 
 | Type | Requirement |
 |---|---|
-| OS | **macOS 15+** (official mlx wheels ship `macosx_15_0_arm64`; full Liquid Glass visuals on macOS 26) |
+| OS | **macOS 15+** (PyTorch ships `macosx_15_0_arm64` wheels; full Liquid Glass visuals on macOS 26) |
 | Chip | **Apple Silicon** (M1 / M2 / M3 / M4 / M5) |
 | Disk | First-launch model download ≈ **2 GB** |
 | Python | 3.13 (only for source-build development; not needed when using the .app) |
@@ -70,7 +70,7 @@ If you're studying abroad or in a foreign-language class, switch to microphone m
 **Translation service (required for translated subtitles)**
 
 whicc doesn't ship a translation model. Translation depends on an external LM Studio / vLLM node exposing an OpenAI-compatible HTTP API.
-Without it, the on-screen **draft subtitle (the live partial recognition) keeps rolling but never becomes a final caption, and is never added to history**.
+When translation is disabled, unconfigured or unavailable, whicc displays the original speech and saves finalized captions in history.
 
 To set up the translation service (required, otherwise no translation):
 
@@ -95,7 +95,7 @@ On first launch the Settings panel will open automatically (or press `⌘,` or c
 
 1. **Download ASR models** — HuggingFace downloads automatically; needs a working network
 2. **Set up the translation service** — Install [LM Studio](https://lmstudio.ai/) on this Mac or any machine on your LAN, load a translation model (`tencent/Hy-MT2-1.8B-GGUF` or larger), and start the OpenAI-compatible server
-3. **Fill in the translation service URL** — e.g. `http://192.168.1.10:1234` (use `http://localhost:1234` if LM Studio is on the same Mac); fill in the actual model ID LM Studio loaded
+3. **Enable translation** — select External priority, enter the URL and model ID, then save and restart the service. For source captions only, skip steps 2 and 3.
 4. **Start watching** — Open any foreign-language video or live stream, subtitles overlay automatically
 
 ### Developers (running from source)
@@ -109,9 +109,8 @@ See [DEVELOPMENT.md](DEVELOPMENT.md) — covers CLI flags, project structure, co
 ```
 System audio / microphone (ScreenCaptureKit / mic)
         ↓  16kHz PCM chunks
-   whicc.py (ASR)                    ← Local Apple Silicon MLX
-   ├─ Qwen3-ASR-0.6B  (Chinese)
-   └─ Nemotron-3.5-ASR (English, two-pass correction)
+   whicc.py (ASR)                    ← Local Apple Silicon PyTorch / MPS
+   └─ Nemotron-3.5-ASR (multilingual streaming, two-pass correction)
         ↓  /tmp/whicc-out/events.jsonl        (partial + final subtitle events)
    translate_stream.py               ← LM Studio / vLLM HTTP
         ↓  /tmp/whicc-out/translation_events.jsonl
@@ -131,11 +130,10 @@ For a fuller architecture diagram, the packaging-mode process tree, and the Back
 
 | Use | Model | Coverage |
 |---|---|---|
-| ASR | Nemotron-3.5-ASR | English + auto-detect (zh / ja / ko / es / de / fr / …) |
-| ASR | Qwen3-ASR-0.6B | Chinese + multiple dialects |
+| ASR | Nemotron-3.5-ASR | Multilingual streaming: Chinese + English + auto-detect (ja / ko / es / de / fr / …) |
 | Translation | Tencent Hy-MT2 | **33 languages, any-to-any** (zh, en, ja, de, fr, es, ru, ko, ar, pt, it, nl, vi, th, id, …) |
 
-Default startup uses Nemotron. Switches to Qwen3 automatically when CJK character density crosses 30%.
+Nemotron handles both Chinese and English; no per-language switching needed.
 
 ---
 
@@ -143,10 +141,10 @@ Default startup uses Nemotron. Switches to Qwen3 automatically when CJK characte
 
 Translation is **off** by default. In the macui Settings panel (gear icon):
 
-1. **Service configuration → Enable translation** — turn on
+1. Select **External priority** in the service settings
 2. **Main URL** — fill in your LM Studio address (e.g. `http://192.168.1.10:1234`)
 3. **Fallback URL** — fill in a local fallback (e.g. `http://localhost:1234`)
-4. **Model name** — fill in the actual model ID LM Studio loaded
+4. **Model name** — enter the loaded model ID, then click **Save and restart translation service**
 
 Config file: `/tmp/whicc-out/lang_config.json`
 
@@ -159,7 +157,7 @@ Config file: `/tmp/whicc-out/lang_config.json`
 }
 ```
 
-If the main URL is unreachable, the fallback kicks in automatically. If both are down, the subtitle shows "Translation service unavailable" while the draft partial keeps rolling (no translation, no history commit).
+If both endpoints are unavailable at startup, whicc shows source captions and retries every 15 seconds.
 
 ### Target language switch
 
@@ -218,8 +216,7 @@ MIT License — see [LICENSE](LICENSE).
 
 Third-party components (see [NOTICE](NOTICE)):
 - **AudioTee** (MIT, by Nick Payne) — compiled into `bin/audiotee` for macOS system audio capture
-- **Qwen3-ASR** (Apache 2.0) — Chinese ASR model
-- **Nemotron 3.5 ASR** (NVIDIA Open Model License) — English ASR model
+- **Nemotron 3.5 ASR** (NVIDIA Open Model License) — multilingual ASR model
 - **Tencent Hy-MT2** (Tencent Model License) — translation model (loaded via LM Studio / vLLM)
 
 ---
@@ -235,10 +232,9 @@ Third-party components (see [NOTICE](NOTICE)):
 
 ## 🙏 Acknowledgements
 
-- [mlx-audio](https://github.com/Blaizzy/mlx-audio) — Apple Silicon MLX inference framework
+- [HuggingFace Transformers](https://huggingface.co/docs/transformers) — Nemotron model loader + streaming inference
 - [Tencent Hy-MT2](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF) — translation model
 - [NVIDIA Nemotron](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) — ASR model
-- [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-4bit) — ASR model
 - [LM Studio](https://lmstudio.ai/) — local LLM runner
 
 ---

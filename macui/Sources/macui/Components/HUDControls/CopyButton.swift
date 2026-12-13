@@ -65,8 +65,8 @@ extension MenuActionHandler {
     @objc func copyCaptions(_ sender: NSMenuItem) {
         guard let item = sender.representedObject as? CopyMenuItem else { return }
         let payload = CaptionClipboard.makePayload(
-            history: item.state?.history ?? [],
-            committed: item.state?.committed,
+            history: item.state?.captions.finalized ?? [],
+            committed: nil,
             format: item.format
         )
         if !CaptionClipboard.copy(payload) {

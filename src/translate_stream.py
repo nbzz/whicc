@@ -31,6 +31,7 @@ from translator_hy_mt2 import (
     set_scene_context, _strip_prompt_leak,
 )
 from languages import normalize_target_language, TargetLanguage
+from config import ABBREV_BEFORE_DOT
 
 
 # ── 共享文件 I/O ─────────────────────────────────────────────────────────────
@@ -103,6 +104,8 @@ def _bilingual_line(event: dict, zh_text: str) -> str:
 
 
 def _source_key(event: dict) -> str:
+    if isinstance(event.get("source_key"), str) and event["source_key"].startswith("asr-"):
+        return event["source_key"]
     return f"{event['seg_start']}-{event['seg_end']}-{event.get('audio_end_sec', 0)}"
 
 
@@ -139,35 +142,40 @@ GLOSSARY_FLUSH_INTERVAL = 50  # 每 50 次命中刷盘一次
 def _track_hits(glossary_path: str | None, glossary: dict, hits: dict):
     """在内存中累计命中次数，定期写回 glossary.json。"""
     global _glossary_flush_counter
-    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
-    meta = glossary.setdefault("_meta", {})
     for term in hits:
-        if term not in meta:
-            meta[term] = {"source": "unknown", "added": now_str, "last_used": now_str, "hits": 1}
-        else:
-            meta[term]["last_used"] = now_str
-            meta[term]["hits"] = meta[term].get("hits", 0) + 1
-        _glossary_hits_buffer[term] = _glossary_hits_buffer.get(term, 0) + 1
-
+        zh = glossary.get("en2zh", {}).get(term, term)
+        _glossary_hits_buffer[zh] = _glossary_hits_buffer.get(zh, 0) + 1
     _glossary_flush_counter += len(hits)
     if _glossary_flush_counter >= GLOSSARY_FLUSH_INTERVAL:
-        _flush_glossary_meta(glossary_path, glossary)
-        _glossary_flush_counter = 0
+        _flush_glossary_meta(glossary_path)
 
 
-def _flush_glossary_meta(glossary_path: str | None, glossary: dict):
-    """将内存中的命中计数刷到 glossary.json。"""
-    if not glossary_path:
+def _flush_glossary_meta(glossary_path: str | None):
+    """只累加磁盘上仍存在的永久词条，不能把临时词库覆盖回用户文件。"""
+    global _glossary_flush_counter
+    if not _glossary_hits_buffer:
         return
     try:
-        import json as _json
-        tmp = glossary_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            _json.dump(glossary, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-        os.replace(tmp, glossary_path)
-    except Exception:
-        pass
+        if not glossary_path or not os.path.isfile(glossary_path):
+            return
+        with open(glossary_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        changed = False
+        for zh, count in _glossary_hits_buffer.items():
+            if zh not in saved.get("zh2en", {}):
+                continue
+            item = saved.setdefault("_meta", {}).setdefault(zh, {"source": "unknown", "added": now})
+            item["last_used"] = now
+            item["hits"] = item.get("hits", 0) + count
+            changed = True
+        if changed:
+            _atomic_write_json(glossary_path, saved)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        print(f"[glossary] 命中统计写入失败: {exc}", flush=True)
+    finally:
+        _glossary_hits_buffer.clear()
+        _glossary_flush_counter = 0
 
 
 # ── 增量翻译状态 ────────────────────────────────────────────────────────────────
@@ -335,16 +343,310 @@ class TranslationState:
         }
 
 
+# ── 稳定前缀: 子句级增量翻译 (纯逻辑, 可离线测试) ────────────────────────────
+#
+# 问题: partial 模式下每条 ASR partial 都把整句从头重翻一遍, 草稿译文先清空
+# 再逐 token 重新长出来, 措辞每次不同 (生产用 temperature=0.7 采样, 同一句
+# 两次重译只有 2/6 逐字一致) → 肉眼可见的闪动。
+#
+# 做法是同声传译领域的"重译 + 稳定前缀": 质量靠整段翻译保证, 闪动在显示层
+# 解决 —— 已经给用户看过的字不再改写。
+#
+#   - 源文按子句边界切分 (逗号/分号/句号之后)。边界之前的源文不会再变
+#     (ASR partial 只追加), 所以每个闭合子句**只翻一次**, 译文冻结。
+#   - 只有最后一个未闭合的子句 (开子句) 是临时的: 隔一段时间带着已提交子句
+#     作上下文重翻, 结果按 merge_shown 的稳定前缀规则决定要不要显示。
+#   - final 时把剩下的子句提交, 译文 = 已提交子句拼接 → 和屏幕上已经显示
+#     的内容逐字一致, 提交瞬间不跳字。
+#
+# 为什么不直接"只翻新增词再拼上去": 实测病句 ("我一直在工作在谷歌长达五年")。
+# 为什么不让模型"接着已有译文续写": 1.8B 模型不遵守, 输出重复前缀; 真正的
+# 前缀约束要解码器支持, OpenAI 兼容接口没有。按子句翻的质量和整句翻等价
+# (实测 10 句只差选词), 所以选"子句"作为提交单位。
+#
+# 英文句首几个词的中文语序注定要变 ("I have been working" → "我一直在工作",
+# 补上 "at Google for five years" 后整句变成 "我在谷歌工作了五年")。这是
+# 真实的语序差异, 贪心解码也躲不开 (实测前缀保持率 0.47), 所以开子句加
+# wait-k: 不足 MIN_OPEN_CHARS 先不出译文。
+
+MIN_OPEN_CHARS = 12             # 开子句至少这么多字符才出临时译文 (wait-k, ≈2-3 个英文词)
+MIN_FIRST_BLOCK_CHARS = 12      # 句首的短子句 ("So," "Well,") 不单独提交, 等后面一起翻
+PROVISIONAL_MIN_INTERVAL = 0.6  # 同一开子句两次临时翻译的最小间隔 (秒)
+PROVISIONAL_MIN_GROWTH = 8      # 间隔不够时, 至少新增这么多字符才值得再翻
+REVISE_MAX_TAIL = 6             # 分歧点之后已显示 ≤ 这么多字符 → 算尾部修订, 可以换
+# 改写点在中间/头部时, 只有新带来的内容足够多才值得换 (否则为了改几个字把
+# 一整行重写, 读写体验更差)。两个条件都要满足: 新增内容绝对量够, 且是
+# 被改写部分的倍数以上 — 后一条挡住"新旧长度相近、只是说法不同"的来回跳。
+REWRITE_MIN_GAIN = 8
+REWRITE_RATIO = 2
+
+_CLOSE_PUNCT = ",;:，；：、"
+_SENT_PUNCT = ".。!！?？"
+
+
+def _dot_closes_sentence(text: str, i: int) -> bool:
+    """text[i] == '.' 是不是句末: 后面得是空白或结尾, 前面的词不能是缩写。"""
+    nxt = text[i + 1] if i + 1 < len(text) else ""
+    if nxt and not nxt.isspace():
+        return False                       # "3.5" / "e.g.x" / URL
+    j = i
+    while j > 0 and (text[j - 1].isalpha() or text[j - 1] == "."):
+        j -= 1
+    word = text[j:i].lower()
+    if word in ABBREV_BEFORE_DOT or len(word) == 1:
+        return False                       # "Dr. Smith" / "J. K. Rowling"
+    return True
+
+
+def split_source_clauses(text: str) -> tuple[list[str], str]:
+    """按子句边界切源文, 返回 (已闭合的子句列表, 开子句)。标点归左侧子句。
+
+    只在"标点后面是空白或结尾"处切 (中文标点后无空格也切), 避开小数、
+    缩写和不带空格的 URL。开子句 = 最后一个边界之后的部分, 可能为空。
+    """
+    closed, start, n = [], 0, len(text)
+    for i, ch in enumerate(text):
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch in _CLOSE_PUNCT:
+            closes = ch not in ",;:" or nxt == "" or nxt.isspace()
+        elif ch == ".":
+            closes = _dot_closes_sentence(text, i)
+        elif ch in _SENT_PUNCT:
+            # 全角标点后中文不带空格, 总是闭合; 半角 "!?" 要求后面是空白
+            closes = ch not in ".!?" or nxt == "" or nxt.isspace()
+        else:
+            closes = False
+        if closes:
+            piece = text[start:i + 1].strip()
+            if piece:
+                closed.append(piece)
+            start = i + 1
+    return closed, text[start:].strip()
+
+
+def _ends_sentence(block: str) -> bool:
+    return bool(block) and block[-1] in _SENT_PUNCT
+
+
+def source_blocks(text: str) -> tuple[list[str], str]:
+    """和 split_source_clauses 一样, 但句首的短子句并到下一块。
+
+    "So," 单独翻是 "所以，", 连着下文翻才是 "那么，" — discourse marker
+    要看后文。非句末且短于 MIN_FIRST_BLOCK_CHARS 的首块不单独提交。
+
+    块的结构必须随源文变长只增不减 (状态机靠它判断 ASR 有没有改写已提交的
+    内容)。所以后面还没有下文时 (源文恰好只是 "Ah yes,"), 短首块也先当开
+    子句留着 — 提交了的话, 下文一来它又被并进下一块, 整句只能重置。
+    """
+    closed, open_ = split_source_clauses(text)
+    blocks = closed + ([open_] if open_ else [])
+    closed_blocks, open_block = (blocks[:-1], blocks[-1]) if open_ else (blocks, "")
+    if closed_blocks and len(closed_blocks[0]) < MIN_FIRST_BLOCK_CHARS \
+            and not _ends_sentence(closed_blocks[0]):
+        if len(closed_blocks) > 1:
+            closed_blocks = [join_text(closed_blocks[0], closed_blocks[1])] + closed_blocks[2:]
+        else:
+            closed_blocks, open_block = [], join_text(closed_blocks[0], open_block)
+    return closed_blocks, open_block
+
+
+def lcp_len(a: str, b: str) -> int:
+    """最长公共前缀长度。"""
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def join_text(prev: str, add: str) -> str:
+    """拼两段文本: CJK 之间直接连, 拉丁字母之间补一个空格。"""
+    if not prev:
+        return add
+    if not add:
+        return prev
+    if ord(prev[-1]) > 0x2E7F or ord(add[0]) > 0x2E7F:
+        return prev + add
+    return prev + " " + add
+
+
+def merge_shown(shown: str, cand: str) -> tuple[bool, str]:
+    """稳定前缀显示规则。shown = 屏幕上的临时译文, cand = 新译文。
+
+    返回 (是否更新, 新的显示文本)。
+      - cand 以 shown 开头   → 追加
+      - shown 以 cand 开头   → 不回缩 (新一次流式刚起步, 只是前缀, 保持不动)
+      - 分歧点之后已显示的 ≤ REVISE_MAX_TAIL → 尾部修订: cand 不比 shown 短就换
+      - 分歧在中间/头部 → 只有新带来的内容 ≥ 8 字且 ≥ 被改写字数的 2 倍才换
+        ("你"→"你们" 这种小改动不该挡住后面 30 个字的新内容); 否则不动,
+        等子句闭合提交时再换成权威译文。
+        (只看"新内容 ≥ 8 字"不够: 模型对同一句话的说法会在 "所以我们可以…" /
+        "这样我们就能…" 之间来回跳, 每次都长了几倍字数, 结果整句反复改写。
+        加上倍数条件后, 新旧长度相近的纯改写就被挡住了。)
+    """
+    if cand.startswith(shown):
+        return True, cand
+    if shown.startswith(cand):
+        return False, shown
+    common = lcp_len(shown, cand)
+    revised = len(shown) - common       # 这一行里会被改掉的字数
+    if revised <= REVISE_MAX_TAIL and len(cand) >= len(shown):
+        return True, cand
+    gained = len(cand) - len(shown)     # 相对屏幕上的文本, 新带来的字数
+    if gained >= REWRITE_MIN_GAIN and gained >= REWRITE_RATIO * revised:
+        return True, cand
+    return False, shown
+
+
+class UtteranceState:
+    """一句话 (两个 ASR final 之间) 的翻译状态。只做决策, 不发请求。"""
+
+    def __init__(self) -> None:
+        self.closed: list[str] = []   # 已提交的子句块 (源文)
+        self.blocks_tgt: list[str] = []  # 和 closed 一一对应的译文
+        self.tgt = ""                 # 已提交块的译文 (冻结, 不再改) = blocks_tgt 拼接
+        # 开子句的两个"源文"要分开记:
+        #   open_req — 上一次**发请求**翻的源文 (节流用)
+        #   open_src — 屏幕上的临时译文实际对应的源文 (提交时能否复用看它)
+        # 新译文被 merge_shown 按住没显示时, 两者不同 — 此时闭合的块不能复用
+        # open_tgt (它是更早一帧的译文, 和这一块对不上)。
+        self.open_req = ""
+        self.open_src = ""
+        self.open_tgt = ""            # 开子句: 屏幕上的临时译文
+        self.seen = ""                # 本句已处理到的源文
+        self.last_req_at = 0.0        # 上次请求的时刻 (monotonic), 节流用
+        self.degraded = False         # 子句翻译失败 → 本句不再出临时译文, final 走全量
+
+    def commit(self, block: str, text: str) -> None:
+        """提交一个块。之后它的译文不再变。"""
+        self.closed.append(block)
+        self.blocks_tgt.append(text)
+        self.tgt = join_text(self.tgt, text)
+        self.open_req = self.open_src = self.open_tgt = ""
+
+    @property
+    def shown(self) -> str:
+        """屏幕上此刻应该显示的整句译文。"""
+        return join_text(self.tgt, self.open_tgt)
+
+    def context(self) -> tuple[str, str]:
+        """翻下一个块时给的上下文: 本句已提交部分的源文 + 译文 (取尾部)。"""
+        src = ""
+        for block in self.closed:
+            src = join_text(src, block)
+        return src[-300:], self.tgt[-200:]
+
+    def same_utterance(self, source: str) -> bool:
+        """source 和本句是不是同一句: 互为前缀就算。
+
+        final 可能比上一条 partial **短** — ASR 在靠前的逗号处切句时,
+        partial 已经带上了后面的词。那也是同一句。
+        """
+        return bool(self.seen) and (source.startswith(self.seen)
+                                    or self.seen.startswith(source))
+
+    def reset(self) -> None:
+        self.__init__()
+
+    def plan_partial(self, source: str, now: float) -> dict:
+        """给一条 partial 定计划。
+
+        返回 {"commit": [要提交的块], "open": 要出临时译文的开子句或 None,
+              "rewritten": ASR 是否改写了已提交的源文}
+        """
+        if not self.same_utterance(source):
+            self.reset()
+        if self.degraded:
+            return {"commit": [], "open": None, "rewritten": False}
+        ready, open_ = source_blocks(source)
+        if ready[:len(self.closed)] != self.closed:
+            self.reset()                 # ASR 改写了已提交的源文 (极少) → 整句重来
+            ready, open_ = source_blocks(source)
+        commit = ready[len(self.closed):]
+        provisional = None
+        if open_ and open_ != self.open_req:
+            grown = len(open_) - len(self.open_req)
+            if len(open_) >= MIN_OPEN_CHARS and (
+                    commit or now - self.last_req_at >= PROVISIONAL_MIN_INTERVAL
+                    or grown >= PROVISIONAL_MIN_GROWTH):
+                provisional = open_
+        return {"commit": commit, "open": provisional, "rewritten": False}
+
+    def plan_final(self, source: str) -> dict:
+        """给 final 定计划: 把源文里剩下的块都提交。
+
+        返回 {"commit": [还要提交的块], "rewritten": 需要调用方整句重译}。
+        final 正好结束在已提交块的边界上时 (见 same_utterance) commit 为空,
+        调用方取 blocks_tgt 的前若干个当译文 — 不用再发请求。
+        """
+        if not self.same_utterance(source):
+            self.reset()
+        # final 正好结束在某个已提交块的边界上 → 那些块的译文直接就是 final
+        acc = ""
+        for block in self.closed:
+            acc = join_text(acc, block)
+            if acc == source:
+                return {"commit": [], "rewritten": False}
+        # final 比已提交部分短、但不在块边界上 (切在某个已提交块**中间** —
+        # partial 带句号被整块提交后, ASR 又在块里的连词前切了句): 那块的
+        # 译文含着下一句的内容, 不能当 final 用, 否则下一句会再翻一遍。
+        # 交给调用方整句重译。
+        ready, open_ = source_blocks(source)
+        if ready[:len(self.closed)] != self.closed:
+            return {"commit": [], "rewritten": True}
+        return {"commit": ready[len(self.closed):] + ([open_] if open_ else []),
+                "rewritten": False}
+
+    def final_text(self, source: str) -> str:
+        """final 的译文: 已提交块里, 落在 source 范围内的那些。
+
+        source 的最后一块可能不带标点 (ASR 在连词/空格处切的), 同样算。
+        """
+        ready, open_ = source_blocks(source)
+        out = ""
+        for text in self.blocks_tgt[:len(ready) + (1 if open_ else 0)]:
+            out = join_text(out, text)
+        return out
 # ── 异步翻译工作线程 ──────────────────────────────────────────────────────────
 
-class TranslateWorker:
-    """后台翻译线程：partial 模式下异步处理翻译任务。"""
+def _source_only(event, reason):
+    return {
+        "event_type": "translation_final",
+        "source_key": _source_key(event),
+        "source_update_mode": "no_translator_passthrough",
+        "source_text": event["text"].strip(),
+        "delta_source_text": event["text"].strip(),
+        "translated_delta_text": "", "translated_full_text": "",
+        "translate_ms": 0, "shared_prefix_len": 0, "glossary_hits": [],
+        "retried": False, "fallback_reason": reason,
+    }
 
-    def __init__(self, translator, trans_state, partial_cache,
+
+def _compact_batch(batch):
+    """两条 final 之间只有一条累积草稿流。保留最新快照，绝不跨句去重。"""
+    kept = []
+    for item in batch:
+        if kept and kept[-1][0] == "partial":
+            if item[0] == "partial" or item[2].startswith(kept[-1][2]):
+                kept.pop()
+        kept.append(item)
+    return kept
+
+
+class TranslateWorker:
+    """后台翻译线程：partial 模式下异步处理翻译任务。
+
+    partial 走"子句提交 + 开子句临时译文" (见上方 UtteranceState 的说明):
+    写到 JSONL 的整句译文序列只追加 / 只改尾部, final 时和已提交的子句
+    逐字一致 — macui 那边只是被动显示这个序列, 所以闪动在这里解决。
+    """
+
+    def __init__(self, translator, trans_state,
                  f_trans, f_zh, f_bi, out_lock, counts, is_partial_mode):
         self.translator = translator
         self.trans_state = trans_state
-        self.partial_cache = partial_cache
+        self._target = trans_state.target_lang
         self.f_trans = f_trans
         self.f_zh = f_zh
         self.f_bi = f_bi
@@ -352,13 +654,20 @@ class TranslateWorker:
         self.counts = counts
         self.is_partial_mode = is_partial_mode
         self._queue: Queue = Queue()
-        self._auto_promote_timer: threading.Timer | None = None
-        self._last_partial_key: str | None = None
-        self._last_partial_zh: str | None = None
-        self._last_partial_src: str | None = None
-        self._last_partial_event: dict | None = None
-        # 增量翻译状态：每个 key 追踪上一次的源文本和翻译
-        self._partial_state: dict[str, tuple[str, str]] = {}  # key → (last_src, last_zh)
+        # 进度不能越过排队中或正在请求的定稿。按入队顺序保存其行首。
+        self._pending: dict[int, int] = {}
+        self._progress_lock = threading.Lock()
+        # 当前这句话的翻译状态 (两个 ASR final 之间只有一句在进行)
+        self.utt = UtteranceState()
+        self._active_key = None
+        # 上一句是否已被 final 提交 — 决定新一句开始时要不要清掉草稿里的残影
+        self._prev_finalized = False
+        # 上一句 final 比它的 partial 短时 (ASR 在靠前的位置切了句), 草稿里
+        # 已经有下一句开头的译文。带着它进下一句: (下一句开头的源文, 屏幕上
+        # 对应的译文)。下一句从它接着长, 而不是先消失再重新出现。
+        self._carry: tuple[str, str] | None = None
+        # 最近一条写到 JSONL 的整句译文 (内容没变就不重复写)
+        self._last_emitted = None
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
@@ -374,27 +683,27 @@ class TranslateWorker:
         """异步处理 partial 事件（仅翻译 + 显示，不写文件）。"""
         self._queue.put(("partial", event, source_text, key))
 
-    def dispatch_final(self, event, source_text, key):
-        """异步处理 final 事件（翻译 + 显示 + 写文件）。"""
+    def safe_offset(self, cursor):
+        with self._progress_lock:
+            return next(iter(self._pending.values()), cursor)
+
+    def reset_offsets(self):
+        with self._progress_lock:
+            self._pending.clear()
+
+    def dispatch_final(self, event, source_text, key, offset):
+        with self._progress_lock:
+            self._pending[id(event)] = offset
         self._queue.put(("final", event, source_text, key))
 
     def _run(self):
         processed = 0
         stopping = False
         while not stopping:
-            try:
-                item = self._queue.get(timeout=0.5)
-            except Empty:
-                continue
+            item = self._queue.get()
             if item is None:
                 break
-            # ── 积压合并:把队列里已到的任务一次性取出,过期 partial 丢弃 ──
-            # 单线程 worker + 每个请求秒级网络延迟,ASR partial(~0.6s 一个)
-            # 必然产出快于消费 — 不丢弃的话队列越积越深,用户看到的字幕
-            # 是几十秒前的内容("翻译非常卡顿"的直接原因)。规则:
-            #  - final 全保留(要写文件/进字幕历史),按到达顺序处理;
-            #  - partial 是 draft,同 key 只有最新一条有意义;该 key 已有
-            #    final 在队里的,partial 直接丢(final 马上覆盖它)。
+            # 网络请求慢时，合并积压的草稿，保留全部定稿。
             batch = [item]
             while True:
                 try:
@@ -405,24 +714,37 @@ class TranslateWorker:
                     stopping = True  # 处理完本批再退,final 不丢
                     break
                 batch.append(nxt)
-            finals = [it for it in batch if it[0] == "final"]
-            final_keys = {it[3] for it in finals}
-            latest_partial: dict[str, tuple] = {}
-            for it in batch:
-                if it[0] == "partial" and it[3] not in final_keys:
-                    latest_partial[it[3]] = it  # 后到覆盖先到 → 只留最新
-            dropped = len(batch) - len(finals) - len(latest_partial)
+            kept = _compact_batch(batch)
+            dropped = len(batch) - len(kept)
             if dropped > 0:
                 print(f"[translate] 队列积压,丢弃 {dropped} 条过期 partial",
                       flush=True)
-            for mode, event, source_text, key in \
-                    finals + list(latest_partial.values()):
+            for mode, event, source_text, key in kept:
                 try:
+                    target = self.trans_state.target_lang
+                    if self._target != target:
+                        self._target = target
+                        self.utt.reset()
+                        self._carry = None
+                        self._prev_finalized = True
+                        self._last_emitted = None
+                    # 识别端撤回了草稿时没有 final，下一句也必须从干净的状态开始。
+                    if key.startswith("asr-") and self._active_key != key:
+                        self._active_key = key
+                        self.utt.reset()
+                        self._last_emitted = None
                     if mode == "partial":
                         self._do_partial(event, source_text, key)
                     else:
-                        out_event = self._do_final(event, source_text, key)
+                        try:
+                            out_event = self._do_final(event, source_text, key)
+                        except Exception as exc:
+                            self.counts["errors"] += 1
+                            print(f"[warn] 定稿失败，保留原文: {exc}", flush=True)
+                            out_event = None
                         self._write_final_output(out_event, event)
+                        with self._progress_lock:
+                            self._pending.pop(id(event), None)
                     processed += 1
                 except Exception as exc:
                     print(f"\n[warn] worker error ({processed} done): {exc}",
@@ -430,163 +752,262 @@ class TranslateWorker:
                     import traceback; traceback.print_exc()
         print(f"[translate] worker exiting after {processed} items", flush=True)
 
-    def _do_partial(self, event, source_text, key):
-        """Partial: 增量翻译 — 只翻译新增部分，追加到已有翻译。
+    # ── 发请求 / 写事件 ──────────────────────────────────────────────────────
 
-        走流式路径：每个翻译 token 都立刻写一个 translation_partial
-        事件，macui 端按 token 浮现。整段 partial 同步保留，因为
-        legacy macui 端只看 cumulative。
+    def _translate_block(self, block: str, on_token, target_lang: str) -> tuple[str, float]:
+        """翻一个子句块。本句已有提交过的块 → 带着它们作上下文 (增量 prompt);
+        否则 (句首第一块) 用普通全量 prompt。"""
+        ctx_src, ctx_tgt = self.utt.context()
+        if ctx_src:
+            text, ms, _meta = self.translator.translate_delta_streaming(
+                block, prev_source_tail=ctx_src, prev_target_tail=ctx_tgt,
+                on_token=on_token, target_lang=target_lang)
+        else:
+            text, ms = self.translator.translate_streaming(
+                block, on_token=on_token, target_lang=target_lang)
+        return text, ms
+
+    def _emit_partial(self, key: str, source_text: str, cumulative: str) -> None:
+        """写一条 translation_partial。cumulative = 屏幕上应该显示的整句译文。
+
+        相同的 source_key 会更新同一行，闭合的子句和可变的尾部单独标记。
         """
-        if self.partial_cache.get(key, (None,))[0] == source_text:
+        cleaned, leak_hit = _strip_prompt_leak(cumulative)
+        if leak_hit:
             return
-
-        t = _format_time(event.get("audio_start_sec", 0))
-        target_lang = resolve_target_lang(source_text, self.trans_state.target_lang)
-
-        # 获取上一次的状态
-        last_src, last_zh = self._partial_state.get(key, ("", ""))
-
-        # Track in-flight streaming state so the per-token callback
-        # can update partial_state on every chunk and the legacy
-        # 'full' value of any single token is always the cumulative
-        # translation (last_zh + this run's full).  Closed over by
-        # the streaming on_token callback below.
-        cumulative_zh = [last_zh]  # mutable box so on_token can mutate
-
-        def _on_token_streaming(piece: str, full: str) -> None:
-            # piece: 新增的 token；full: 本次翻译累计中文全文
-            # 我们要把 "last_zh + full" 写到 JSONL 让 macui 看到
-            # 完整的"已经看到的源文 → 翻译"映射。
-            #
-            # 同样检查 prompt leak：模型有时把 "只输出翻译结果..." 这种
-            # system prompt 当源文翻译出来。partial 也走 leak 检测，
-            # 命中就 drop partial（不写 JSONL），避免 macui 看到一堆
-            # "只输出翻译结果" 的 draft。
-            cumulative_zh = last_zh + full
-            _, leak_hit = _strip_prompt_leak(cumulative_zh)
-            if leak_hit:
-                return
-            self._partial_state[key] = (source_text, cumulative_zh)
-            self.partial_cache[key] = (source_text, cumulative_zh)
-            ev = {
-                "event_type": "translation_partial",
-                "source_key": key,
-                "source_text": source_text,
-                "translated_full_text": last_zh + full,
-                "is_streaming_token": True,
-                "streaming_piece": piece,
-            }
+        # 只有已经闭合的子句能加亮。直接传文字，避免 Python 与 Swift
+        # 对 emoji 和组合字符的长度计算不同。文字没变但子句已确认也要通知 UI。
+        stable = self.utt.tgt if cleaned.startswith(self.utt.tgt) else ""
+        snapshot = (key, cleaned, stable)
+        if snapshot == self._last_emitted:
+            return
+        ev = {
+            "event_type": "translation_partial",
+            "source_key": key,
+            "source_text": source_text,
+            "translated_full_text": cleaned,
+            "stable_translated_prefix": stable,
+            "is_streaming_token": True,
+            "streaming_piece": "",
+        }
+        try:
             with self.out_lock:
                 self.f_trans.write(json.dumps(ev, ensure_ascii=False) + "\n")
                 self.f_trans.flush()
+        except Exception as exc:
+            print(f"[partial] 写 partial 事件失败: {exc}", flush=True)
+            return
+        self._last_emitted = snapshot
 
-        if last_src and source_text.startswith(last_src):
-            # 纯追加：新文本以旧文本为前缀，只翻译新增部分
-            delta_src = source_text[len(last_src):]
-            if not delta_src.strip():
-                return
-            try:
-                _log_glossary_hits(self.translator, delta_src, target_lang)
-                full_zh, ms, _meta = self.translator.translate_delta_streaming(
-                    delta_src,
-                    prev_source_tail=last_src[-40:],
-                    prev_target_tail=last_zh[-20:],
-                    on_token=_on_token_streaming,
-                    target_lang=target_lang,
-                )
-            except Exception as exc:
-                print(f"\n[partial] delta 翻译失败: {exc}", flush=True)
-                # H10 修:发空 partial 事件,让 macui 清掉旧 draft ——
-                # 否则流式推到一半的 partial 永远留在 UI,用户看到死文本。
-                self._write_failed_partial(key, source_text)
-                return
-            if _is_explanation(full_zh):
-                return
-            # 追加到已有翻译
-            final_zh = last_zh + full_zh
+    def _write_clear_partial(self, key: str, source_text: str) -> None:
+        """给 macui 发一条空译文的 partial, 清掉草稿里的旧译文。
+
+        新的一句开始、且上一句已经提交过的时候用: 此时草稿槽里是上一句的
+        残影, 留着会和新一句的原文对不上。
+        """
+        ev = {
+            "event_type": "translation_partial",
+            "source_key": key,
+            "source_text": source_text,
+            "translated_full_text": "",  # 空串 → macui 清掉 draft 译文
+            "is_streaming_token": False,
+        }
+        try:
+            with self.out_lock:
+                self.f_trans.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                self.f_trans.flush()
+        except Exception as exc:
+            print(f"[partial] 写清空事件失败: {exc}", flush=True)
+        self._last_emitted = None
+
+    def _degrade(self, exc: BaseException) -> None:
+        """子句翻译失败: 本句不再出临时译文, final 时整句重译 (权威译文)。"""
+        if not self.utt.degraded:
+            self.counts["fallbacks"] += 1
+            print(f"\n[warn] 子句翻译失败, 本句改为 final 时整句重译: {exc}",
+                  flush=True)
+        self.utt.degraded = True
+
+    # ── 子句提交 / 开子句临时译文 ────────────────────────────────────────────
+
+    def _commit_block(self, block: str, source_text: str, key: str,
+                      target_lang: str, emit: bool = True) -> tuple[str, float]:
+        """提交一个闭合的块: 翻一次 (流式), 之后译文冻结。
+
+        开子句的临时译文正好覆盖这一块 → 直接复用, 不发请求。
+        否则流式输出按 merge_shown 和临时译文对齐: 能接上就顺着长, 接不上
+        (整个说法都变了) 就保持不动, 请求结束后一次性换成权威译文。
+        """
+        if block == self.utt.open_src == self.utt.open_req and self.utt.open_tgt:
+            text, ms = self.utt.open_tgt, 0.0
         else:
-            # 源文本变化较大，全量翻译（少见）—— 也走流式
+            base = self.utt.tgt
+            shown = [self.utt.open_tgt]  # 闭包里可变
+
+            def on_token(_piece: str, full: str) -> None:
+                ok, shown[0] = merge_shown(shown[0], full.strip())
+                if ok and emit:
+                    self._emit_partial(key, source_text, join_text(base, shown[0]))
+
+            _log_glossary_hits(self.translator, block, target_lang)
+            self.utt.last_req_at = time.monotonic()
+            text, ms = self._translate_block(block, on_token, target_lang)
+            text = text.strip()
+            if not text or _is_explanation(text):
+                raise RuntimeError(f"bad clause output: {text[:40]!r}")
+        self.utt.commit(block, text)
+        self.counts["deltas"] += 1         # 每提交一个子句块算一次增量
+        if emit:
+            self._emit_partial(key, source_text, self.utt.shown)
+        return text, ms
+
+    def _provisional_block(self, block: str, source_text: str, key: str,
+                           target_lang: str) -> None:
+        """开子句的临时译文: 带上下文重翻, 显示与否由 merge_shown 决定。"""
+        base = self.utt.tgt
+        shown = [self.utt.open_tgt]
+
+        def on_token(_piece: str, full: str) -> None:
+            ok, shown[0] = merge_shown(shown[0], full.strip())
+            if ok:
+                self.utt.open_src, self.utt.open_tgt = block, shown[0]
+                self._emit_partial(key, source_text, join_text(base, shown[0]))
+
+        _log_glossary_hits(self.translator, block, target_lang)
+        self.utt.last_req_at = time.monotonic()
+        self.utt.open_req = block
+        try:
+            text, _ms = self._translate_block(block, on_token, target_lang)
+        except Exception:
+            # 流中断：画面可以暂留，不能把半截结果当作完整译文复用。
+            self.utt.open_src = ""
+            raise
+        if text.strip() != self.utt.open_tgt or _is_explanation(text):
+            self.utt.open_src = ""
+
+    # ── partial / final ──────────────────────────────────────────────────────
+
+    def _do_partial(self, event, source_text, key):
+        """Partial: 提交新闭合的子句块 + 按需刷新开子句的临时译文。"""
+        if not self.utt.same_utterance(source_text):
+            # 新的一句开始
+            carried = False
+            if self._carry and source_text.startswith(self._carry[0]):
+                # 屏幕上的草稿译文本来就是这个开头的译文 (从上一句带过来的):
+                # 原地保留, 当作这一句已经显示的开子句。open_req 留空, 所以
+                # 马上会带着新长出来的源文重翻一次, 按稳定前缀规则接着往下长。
+                self.utt.reset()
+                self.utt.seen = self.utt.open_src = self._carry[0]
+                self.utt.open_tgt = self._carry[1]
+                self._emit_partial(key, source_text, self.utt.open_tgt)
+                carried = True
+            self._carry = None
+            if not carried:
+                # 上一句已经提交过 → 草稿里是它的残影, 清掉;
+                # 上一句还没提交 (ASR 改写/回缩) → 留着, 等新译文出来再覆盖
+                if self._prev_finalized:
+                    self._write_clear_partial(key, source_text)
+                self.utt.reset()
+            self._prev_finalized = False
+        if self.utt.degraded:
+            return
+
+        target_lang = resolve_target_lang(source_text, self._target)
+        plan = self.utt.plan_partial(source_text, time.monotonic())
+        try:
+            for block in plan["commit"]:
+                self._commit_block(block, source_text, key, target_lang)
+        except Exception as exc:
+            self._degrade(exc)
+            self.utt.seen = source_text
+            return
+        if plan["open"]:
             try:
-                _log_glossary_hits(self.translator, source_text, target_lang)
-                full_zh, ms = self.translator.translate_streaming(
-                    source_text,
-                    on_token=_on_token_streaming,
-                    target_lang=target_lang,
-                )
+                self._provisional_block(plan["open"], source_text, key, target_lang)
             except Exception as exc:
-                print(f"\n[partial] 全量翻译失败: {exc}", flush=True)
-                # 同上,失败时给 UI 发空 partial 清掉旧 draft。
-                self._write_failed_partial(key, source_text)
-                return
-            if _is_explanation(full_zh):
-                return
-            final_zh = full_zh
+                # 临时译文失败不算致命 — 下一帧源文再长一点会重试
+                print(f"\n[partial] 开子句翻译失败: {exc}", flush=True)
+        self.utt.seen = source_text
 
-        # 关键：流式过程中已经写过 N 个 token 事件了（每个 token
-        # 一次 translation_partial），不要在 _do_partial 末尾再
-        # 写一次 cumulative 整段 — 那样会盖掉最后一个流式事件。
-        # _do_final 看到 streaming token 之后会用最终 cumulative
-        # 写 final 事件。cumulative_zh 已经在 _on_token_streaming
-        # 末尾设过 last_zh + full 等于 final_zh 的"完整版"了。
-
-        # 但要 stdout 显示最新状态
+        # stdout 显示最新状态
+        t = _format_time(event.get("audio_start_sec", 0))
         with self.out_lock:
-            sys.stdout.write(f"\r\033[K[partial][{t}] {final_zh}")
+            sys.stdout.write(f"\r\033[K[partial][{t}] {self.utt.shown}")
             sys.stdout.flush()
 
     def _do_final(self, event, source_text, key):
-        """Final: 永远全量重译，不信任 partial_cache。
+        """Final: 把这句话剩下的子句块提交。
 
-        设计原则（2026-06-28 修复）：partial 是草稿（实时流式显示用,可以错）,
-        final 是正式字幕（必须正确）。Partial 用 prev_source_tail(40字) +
-        prev_target_tail(20字) 小窗口增量翻,LLM 上下文不足会幻觉。
-        Final 时拿完整 source 重译,partial 错了就覆盖。
+        屏幕上已经显示的是"已提交子句 + 开子句临时译文"。final 只翻还没
+        提交的块, 译文 = 已提交块拼接 → 和草稿逐字一致, 提交瞬间不跳字
+        (临时译文正好覆盖最后一块时直接复用, 连请求都不用发)。
 
-        兜底: 全量重译失败时,如果 partial_cache 还在,退回用 partial (它错了
-        也比没字幕强)。这个 fallback 用 fallback_reason 标记方便调试。
+        走不了增量时 (没有 partial 铺垫 / 子句翻译失败 / ASR 改写了已提交
+        部分) 退回**整句全量重译** — 那是权威译文, 正确性优先于稳定。
         """
-        # 1. 取出 partial_cache (即使不用也清掉,避免下次 final 还命中)
-        cached_entry = self.partial_cache.pop(key, None)
-        had_cached_partial = cached_entry is not None
-        # cached_entry 格式: (cached_src, cached_zh) — 但 _partial_state 里
-        # 才是最新的 last_src/last_zh(partial 一直更新到最后一刻)。
-        # _partial_state 在 partial 期间被 _on_token_streaming 持续刷新,
-        # 比 partial_cache 更新。用它做兜底匹配。
-        last_src, last_zh = self._partial_state.get(key, ("", ""))
+        target_lang = resolve_target_lang(source_text, self._target)
+        same = self.utt.same_utterance(source_text)
+        # final 比上一条 partial 短: 草稿已经翻到了下一句的开头 (见 self._carry)
+        shown_before = self.utt.shown
+        seen_before = self.utt.seen
+        shorter = same and len(source_text) < len(seen_before)
+        plan = self.utt.plan_final(source_text)
+        zh, translate_ms, mode, fallback_reason = "", 0.0, "", ""
 
-        # 2. 全量重译 source_text
-        target_lang = resolve_target_lang(source_text, self.trans_state.target_lang)
-        _log_glossary_hits(self.translator, source_text, target_lang)
-        fallback_reason = ""
-        zh = ""
-        translate_ms = 0.0
-
-        try:
-            zh, translate_ms = self.translator.translate(
-                source_text, target_lang=target_lang
-            )
-        except Exception as exc:
-            # 全量翻译失败 → 兜底用 partial 累积 (如果 source 一致)
-            self.counts["errors"] += 1
-            if last_src == source_text and last_zh:
-                zh = last_zh
-                fallback_reason = f"full_translate_failed_use_partial: {exc}"
+        incremental = same and not plan["rewritten"] and not self.utt.degraded
+        if incremental:
+            try:
+                for block in plan["commit"]:
+                    # shorter 时提交后的整句译文比屏幕上的短 — 不发这条 partial,
+                    # 结束时把草稿"从前面收"而不是"从后面砍"(见下方 carry)
+                    _text, block_ms = self._commit_block(
+                        block, source_text, key, target_lang, emit=not shorter)
+                    translate_ms += block_ms
+                zh, mode = self.utt.final_text(source_text), "clause_commit"
+                if not zh:
+                    incremental = False
+            except Exception as exc:
+                print(f"\n[warn] 子句提交失败, 退回整句重译: {exc}", flush=True)
+                incremental = False
                 self.counts["fallbacks"] += 1
-                print(
-                    f"\r\033[K[warn] full translate failed @ {key}, "
-                    f"using partial fallback: {exc}",
-                    flush=True,
-                )
-            else:
-                return self._error_event(event, source_text, str(exc))
 
-        # 3. prompt leak 兜底: 全量翻译内部已剥 _strip_prompt_leak,
-        # 但翻译器偶尔漏过 — 再 check 一次整段,命中就 drop final。
+        if not incremental:
+            mode = "full_translate"
+            try:
+                zh, translate_ms = self.translator.translate(
+                    source_text, target_lang=target_lang
+                )
+            except Exception as exc:
+                # 全量翻译失败 → 兜底用屏幕上已有的译文 (它错了也比没字幕强)
+                self.counts["errors"] += 1
+                if (self.utt.seen == source_text and self.utt.shown
+                        and self.utt.open_src and self.utt.open_src == self.utt.open_req):
+                    zh = self.utt.shown
+                    mode = "full_translate_failed_use_partial"
+                    fallback_reason = f"full_translate_failed_use_partial: {exc}"
+                    self.counts["fallbacks"] += 1
+                    print(
+                        f"\r\033[K[warn] full translate failed @ {key}, "
+                        f"using partial fallback: {exc}",
+                        flush=True,
+                    )
+                else:
+                    return {
+                        "event_type": "translation_error",
+                        "source_key": key,
+                        "source_seg_start": event.get("seg_start"),
+                        "source_seg_end": event.get("seg_end"),
+                        "source_text": source_text,
+                        "error": str(exc),
+                        "retriable": True,
+                    }
+
+        # prompt leak 兜底: 命中就 drop, 不把翻译器的 prompt 当字幕显示
         cleaned_zh, leak_hit = _strip_prompt_leak(zh)
         if leak_hit:
             with self.out_lock:
                 print(
-                    f"\r\033[K[warn] drop leak final (full) @ {key} "
+                    f"\r\033[K[warn] drop leak final @ {key} "
                     f"src={source_text[:50]!r}",
                     flush=True,
                 )
@@ -594,31 +1015,36 @@ class TranslateWorker:
             return None
         zh = cleaned_zh
 
-        # 4. 决定 source_update_mode — 调试用,UI 不依赖它。
-        # - full_translate: 没有 partial (first-final 或 partial 被丢)
-        # - full_translate_corrected_partial: 有 partial 且本次覆盖了它
-        if had_cached_partial and not fallback_reason:
-            mode = "full_translate_corrected_partial"
-        elif fallback_reason:
-            mode = "full_translate_failed_use_partial"
-        else:
-            mode = "full_translate"
+        # final 比 partial 短: 草稿译文 = "这句的译文 + 下一句开头的译文"。
+        # 前半进了已提交行, 后半原地留给下一句当起点。要求屏幕上的译文确实
+        # 以本句译文开头 (语序没乱; 句尾标点可能有出入, 去掉再比) — 对不上
+        # 就不带, 下一句从零开始。
+        # 放在泄漏检查之后: final 真被 drop 的话不能动草稿。
+        self._carry = None
+        if shorter and zh and shown_before:
+            core = zh.rstrip("。.!！？?，,、；;：: ")
+            remainder = seen_before[len(source_text):].strip()
+            if core and shown_before.startswith(core) and remainder:
+                carried_tgt = shown_before[len(core):].lstrip("。.!！？?，,、；;：: ")
+                if carried_tgt:
+                    self._carry = (remainder, carried_tgt)
 
-        # 5. 更新 trans_state 缓冲 — 下一个 final 的 delta 计算需要
+        # 更新 trans_state 缓冲 (同步模式 / 调试用), 清掉本句状态
         self.trans_state.last_source_text = source_text
         self.trans_state.last_translated_text = zh
         self.trans_state.last_source_key = key
-        # 同步清掉 _partial_state 这个 key — final 已落地,partial 状态归零
-        self._partial_state.pop(key, None)
+        self.utt.reset()
+        self._prev_finalized = True
+        if not self._carry:
+            self._last_emitted = None
         self.counts["translated"] += 1
 
-        out_event = {
+        return {
             "event_type": "translation_final",
             "source_key": key,
             "source_update_mode": mode,
             "source_text": source_text,
-            # delta_source_text / translated_delta_text 字段保留以兼容旧 UI,
-            # 但语义上是"本次重译覆盖了之前所有 partial",而非 delta。
+            # delta_* 字段保留以兼容旧 UI, 语义是整句
             "delta_source_text": source_text,
             "translated_delta_text": zh,
             "translated_full_text": zh,
@@ -628,38 +1054,23 @@ class TranslateWorker:
             "retried": False,
             "fallback_reason": fallback_reason,
         }
-        return out_event
-
-    def _write_failed_partial(self, key: str, source_text: str) -> None:
-        """翻译失败时给 macui 发一个空 partial 事件,清掉 UI 上的旧 draft。
-        H10 修:之前失败路径只 print,流式推到一半的 partial 永远留在 UI。
-        """
-        ev = {
-            "event_type": "translation_partial",
-            "source_key": key,
-            "source_text": source_text,
-            "translated_full_text": "",  # 空串 → macui 清掉 draft
-            "is_streaming_token": False,
-        }
-        try:
-            with self.out_lock:
-                self.f_trans.write(json.dumps(ev, ensure_ascii=False) + "\n")
-                self.f_trans.flush()
-        except Exception as exc:
-            # 写盘失败 (磁盘满 / out_dir 不可写),不要让 _do_partial 抛错
-            # 把 already-excepting 路径给覆盖了 — print 一下即可。
-            print(f"[partial] 写失败事件失败: {exc}", flush=True)
 
     def _write_final_output(self, out_event, event):
         """把 _do_final 返回的 out_event 写到所有 JSONL 文件 + stdout。
         抽出公共写盘逻辑,让 _do_final 内部不再关心 IO。
         """
-        if out_event is None:
-            return
-
-        if out_event.get("event_type") == "translation_error":
+        if not out_event or out_event.get("event_type") == "translation_error":
+            self.utt.reset()
+            self._carry = None
+            self._prev_finalized = True
+            self._last_emitted = None
             with self.out_lock:
-                print(f"\n[warn] {out_event.get('error', '')[:60]}", flush=True)
+                if out_event:
+                    print(f"\n[warn] {out_event.get('error', '')[:60]}", flush=True)
+                    self.f_trans.write(json.dumps(out_event, ensure_ascii=False) + "\n")
+                self.f_trans.write(json.dumps(_source_only(event, "translation_failed"),
+                                              ensure_ascii=False) + "\n")
+                self.f_trans.flush()
             return
 
         zh_full = out_event["translated_full_text"]
@@ -687,9 +1098,13 @@ class TranslateWorker:
 def _load_state(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {"byte_offset": 0}
+            state = json.load(f)
+        if (isinstance(state, dict) and type(state.get("byte_offset")) is int
+                and isinstance(state.get("pending_partial_line", ""), str)):
+            return state
+    except (OSError, ValueError):
+        pass
+    return {"byte_offset": 0}
 
 
 def _save_state(path: str, state: dict):
@@ -697,6 +1112,44 @@ def _save_state(path: str, state: dict):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False)
     os.replace(tmp, path)
+
+
+def _config_text(config, key):
+    value = config.get(key) if isinstance(config, dict) else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _read_terms(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} 需要 JSON 对象")
+    return data
+
+
+def _translation_context(paths, user_scene, now):
+    """同时读取永久词库、临时词库和场景，过期后只保留用户自己的配置。"""
+    base_path, terms_path, scene_path = paths
+    base = _read_terms(base_path)
+    scene = _read_terms(scene_path)
+    expiry = scene.get("expires_at")
+    deadline = datetime.datetime.fromisoformat(expiry).timestamp() if expiry else None
+    active = scene.get("status") == "applied" and (deadline is None or now < deadline)
+    temp = _read_terms(terms_path) if active or not scene else {}
+    if scene.get("event_name") and temp.get("event_name", scene["event_name"]) != scene["event_name"]:
+        temp = {}
+    glossary = {}
+    for direction in ("en2zh", "zh2en"):
+        terms = dict(base.get(direction, {}))
+        for key, item in temp.get(direction, {}).items():
+            value = item.get("translation") if isinstance(item, dict) else item
+            if isinstance(value, str) and value:
+                terms[key] = value
+        glossary[direction] = terms
+    return glossary, scene.get("temp_scene_text", "") if active else user_scene, deadline if active else None
 
 
 # ── 主循环 ──────────────────────────────────────────────────────────────────────
@@ -726,9 +1179,14 @@ def main():
                         help="远端翻译回退 URL (本机 LM Studio 等)。"
                              "空 = 同上,只走 lang_config.json。")
     parser.add_argument("--glossary", default=os.path.join(os.path.dirname(__file__), "glossary.json"))
-    parser.add_argument("--temperature", type=float, default=0.7)
-    parser.add_argument("--top-p", type=float, default=0.6)
-    parser.add_argument("--top-k", type=int, default=5)
+    # 默认贪心解码 (temperature=0): 同一源文每次结果逐字一致。稳定前缀方案
+    # 依赖这一点 — 采样 (原默认 0.7) 下同一句话两次重译只有 2/6 一致, final
+    # 重译一遍措辞就变 ("最喜欢" / "最享受"), 是闪动的放大器。实测贪心在
+    # 长句 / 中→英上没有重复退化, 质量不低于采样。
+    parser.add_argument("--temperature", type=float, default=0.0,
+                        help="采样温度 (默认 0 = 贪心, 保证同一源文译文稳定)")
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--top-k", type=int, default=1)
     parser.add_argument("--repetition-penalty", type=float, default=1.02)
     parser.add_argument("--poll-interval", type=float, default=0.05,
                         help="轮询间隔（秒，默认 0.05）")
@@ -742,7 +1200,7 @@ def main():
     parser.add_argument("--target-lang", default="auto",
                         help="目标语言（auto=自动检测，或语言名如 'Japanese', 'German', 'zh-cn'）")
     parser.add_argument("--force-enable", action="store_true",
-                        help="绕过 lang_config.json 的 translation_enabled 检查 (用于 .app 打包模式)")
+                        help="命令行显式启用翻译，忽略配置开关")
     args = parser.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -758,21 +1216,26 @@ def main():
     # 整体覆盖（dict 全量 json.dump）—— 那会把其他键全删掉。
     # 标准做法：只读自己关心的键，写回时用 read-modify-write。
     lang_cfg = {}
+    config_writable = False
     try:
         with open(os.path.join(args.out_dir, "lang_config.json"), "r") as f:
-            lang_cfg = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+            data = json.load(f)
+            if isinstance(data, dict):
+                lang_cfg = data
+                config_writable = True
+    except FileNotFoundError:
+        config_writable = True
+    except (OSError, ValueError):
         pass
-    configured_url = (lang_cfg.get("translation_url") or "").strip()
-    configured_fb = (lang_cfg.get("translation_fallback_url") or "").strip()
+    configured_url = _config_text(lang_cfg, "translation_url")
+    configured_fb = _config_text(lang_cfg, "translation_fallback_url")
     # 优先级: lang_config.json (用户 UI 配) > CLI 参数
     # 现在 CLI 默认值是 "" 空串,
-    # 用户没在 UI 配翻译节点 → vllm_url = "", 下面 candidates 是空,
-    # translate_stream 干净退出 + 提示用户去 macui 配翻译。
+    # 没配置节点时，常驻模式继续提交原文。
     vllm_url = configured_url if configured_url else (args.vllm_url or "").strip()
     # 不要把 CLI 默认值写回 lang_config.json — 那是用户私有的局域网地址,
     # 写回去会让 Ethan 之类朋友看到你家的 vllm URL 当成默认。
-    if not configured_url and vllm_url:
+    if config_writable and not configured_url and vllm_url:
         # 用户通过 CLI 显式传了 --vllm-url, 把这个写回 lang_config.json
         # 默认值(我们在 BackendLauncher 不传了,这里要确保)。
         lang_cfg["translation_url"] = vllm_url
@@ -789,25 +1252,13 @@ def main():
             configured_fb = f"http://{configured_fb}"
         print(f"[translate] 使用配置的翻译回退: {configured_fb}", flush=True)
 
-    # 翻译节点总开关:lang_config.json 的 translation_enabled 决定是否
-    # 真的连远端翻译节点。默认 False — 即使填了 URL 也不会自动启用,
-    # 用户必须显式开。关 = 翻译不可用 (不再回退到本地,本地 transformers
-    # 后端已删除)。改完需重启 translate_stream 生效。
-    translation_enabled = bool(lang_cfg.get("translation_enabled", False))
-    if not translation_enabled and not args.force_enable:
-        print(f"[translate] translation_enabled=False,翻译未启用,退出", flush=True)
-        print(f"[translate] 请在 macui 设置 → 服务配置 → 启用远端翻译,"
-              f"并配置翻译节点地址", flush=True)
-        sys.exit(3)  # 3 = 等配置(非故障),BackendLauncher 监控按 code 区分提示
-    if args.force_enable and not translation_enabled:
-        print(f"[translate] --force-enable 覆盖 lang_config.json 的 enabled=False,"
-              f"继续启动 (打包模式 .app 行为)", flush=True)
-    print(f"[translate] translation_enabled=True,允许走远端翻译", flush=True)
+    # 常驻模式即使关闭翻译也持续提交原文。离线评估仍要求真实的翻译服务。
+    translation_enabled = args.force_enable or lang_cfg.get("translation_enabled") is True
 
     # 远端模型名称：lang_config.json 里的 translation_model 优先，
     # 否则用 --translation-model CLI，否则回退到 --model-id 默认值。
     # 这样 UI 配置能覆盖 CLI 默认，CLI 又能覆盖硬编码值。
-    configured_model = (lang_cfg.get("translation_model") or "").strip()
+    configured_model = _config_text(lang_cfg, "translation_model")
     cli_model = (args.translation_model or "").strip()
     if configured_model:
         model_id = configured_model
@@ -830,7 +1281,7 @@ def main():
     # 未配置 → 跟主 URL 共用 model_id (向后兼容,旧用户零迁移)
     # 如果主 model_id 也是空 (用户没在 UI/CLI 配),fb 也保持空,
     # 由 vLLM 服务端自己选默认模型。
-    configured_fb_model = (lang_cfg.get("translation_fallback_model") or "").strip()
+    configured_fb_model = _config_text(lang_cfg, "translation_fallback_model")
     fb_model_id = configured_fb_model if configured_fb_model else model_id
     if configured_fb_model:
         print(f"[translate] 使用配置的 fallback 模型: {fb_model_id}", flush=True)
@@ -845,7 +1296,7 @@ def main():
     # 3. --vllm-url CLI 参数 (外部脚本可能传,BackendLauncher 不传)
     # 4. --vllm-fallback-url CLI 参数 (同上)
     # CLI 的 --vllm-url / --vllm-fallback-url 默认值都是 ""
-    # 只有任一来源配出 URL 才会进 candidates;都空就下面 if not candidates 退出。
+    # 只加入非空地址。
     candidates: list[str] = []
     if vllm_url:
         candidates.append(vllm_url)
@@ -855,13 +1306,11 @@ def main():
     if cli_fb and cli_fb not in candidates:
         candidates.append(cli_fb)
 
-    if not candidates:
-        print(f"[translate] 未配置任何翻译节点 URL (translation_url / "
-              f"translation_fallback_url / --vllm-url / --vllm-fallback-url),退出", flush=True)
-        # exit 3 = 等配置,不是故障。用户在设置页填好地址(lang_config
-        # 保存)后,BackendLauncher 监控检测到配置文件更新会立即重启
-        # 本进程,新 URL 生效 — 用户不用手动"保存并重启"。
-        sys.exit(3)
+    source_only = not translation_enabled or not candidates
+    if source_only:
+        print("[translate] 翻译关闭或未配置地址，仅显示原文", flush=True)
+        if args.once:
+            sys.exit(3)
 
     # per-URL model_map: fallback URL 用 fb_model_id (可能跟主 URL 不同)
     # 主 URL 用 model_id (fallback map 里没写)。backend 内部 _resolve_ipv4
@@ -876,8 +1325,8 @@ def main():
     # per-URL API key: 主/备节点各自的鉴权 key(macui 设置页配,可空)。
     # 非空时该 URL 的所有请求(探活 + 翻译)带 Authorization: Bearer 头。
     api_key_map: dict[str, str] = {}
-    main_api_key = (lang_cfg.get("translation_api_key") or "").strip()
-    fb_api_key = (lang_cfg.get("translation_fallback_api_key") or "").strip()
+    main_api_key = _config_text(lang_cfg, "translation_api_key")
+    fb_api_key = _config_text(lang_cfg, "translation_fallback_api_key")
     if vllm_url and main_api_key:
         api_key_map[vllm_url] = main_api_key
     if configured_fb and fb_api_key:
@@ -889,7 +1338,7 @@ def main():
 
     # 请求端点: auto(默认,404 自适应) / chat(/v1/chat/completions) /
     # responses(/v1/responses — GPT 系列流式端点,一些站点只提供它)
-    endpoint = (lang_cfg.get("translation_endpoint") or "auto").strip().lower()
+    endpoint = (_config_text(lang_cfg, "translation_endpoint") or "auto").lower()
     if endpoint not in ("auto", "chat", "responses"):
         print(f"[translate] 未知 translation_endpoint '{endpoint}',回退 auto", flush=True)
         endpoint = "auto"
@@ -924,9 +1373,9 @@ def main():
             return None
 
     TRANSLATOR_RETRY_SEC = 15.0
-    translator = _try_build_translator()
+    translator = None if source_only else _try_build_translator()
     last_translator_retry = time.monotonic()
-    if translator is None:
+    if translator is None and not source_only:
         if args.once:
             print("[translate] --once 模式且节点不可达,退出", flush=True)
             sys.exit(1)
@@ -935,13 +1384,16 @@ def main():
 
     state = _load_state(state_path)
     byte_offset = state.get("byte_offset", 0)
-    pending_partial_line = state.get("pending_partial_line", "")
+    # 半行留在源文件，持久化只记录完整行边界。兼容旧版已读入的半行。
+    byte_offset = max(0, byte_offset - len(state.get("pending_partial_line", "").encode()))
+    file_id = state.get("file_id")
+    observed_size = byte_offset
 
     f_trans = open(trans_events_path, "a", encoding="utf-8")
     f_zh = open(zh_txt_path, "a", encoding="utf-8")
     f_bi = open(bilingual_path, "a", encoding="utf-8")
 
-    if translator is None:
+    if translator is None and not source_only:
         # 一次性告知 UI 进入"仅原文"模式 — 正式字幕走上面的原文透传,
         # 但用户得知道译文为什么没了(走 translation_final 通道,跟
         # BackendLauncher.appendBackendNotice 同款形态)。
@@ -968,6 +1420,9 @@ def main():
 
     # 解析目标语言
     initial_target_lang = None  # None = auto
+    cli_target = args.target_lang.lower() != "auto"
+    if not cli_target and isinstance(lang_cfg.get("target_lang"), str):
+        args.target_lang = lang_cfg["target_lang"] or "auto"
     if args.target_lang.lower() != "auto":
         try:
             tl = normalize_target_language(args.target_lang)
@@ -982,7 +1437,6 @@ def main():
     lang_config_path = os.path.join(args.out_dir, "lang_config.json")
 
     trans_state = TranslationState(target_lang=initial_target_lang)
-    partial_cache: dict[str, tuple[str, str]] = {}
 
     worker = None
 
@@ -992,7 +1446,7 @@ def main():
         nonlocal worker
         if is_partial_mode and worker is None and translator is not None:
             worker = TranslateWorker(
-                translator, trans_state, partial_cache,
+                translator, trans_state,
                 f_trans, f_zh, f_bi, out_lock, counts, is_partial_mode,
             )
             worker.start()
@@ -1000,14 +1454,14 @@ def main():
 
     _start_worker()
 
+    saved_position = None
+
     def _flush_state():
-        # 注: 早期版本还持久化 processed_keys/failed_keys 两个集合,但去重
-        # 逻辑已改走 partial_cache,它们只增不读、每次全量序列化 — 长会话
-        # 内存与磁盘 IO 无限上涨,已删除。旧 state 文件里的多余键被忽略。
-        _save_state(state_path, {
-            "byte_offset": byte_offset,
-            "pending_partial_line": pending_partial_line,
-        })
+        nonlocal saved_position
+        offset = worker.safe_offset(byte_offset) if worker is not None else byte_offset
+        if saved_position != (offset, file_id):
+            _save_state(state_path, {"byte_offset": offset, "file_id": file_id})
+            saved_position = (offset, file_id)
 
     def _write_output(event, out_event):
         """写翻译结果到文件和终端（final 模式同步调用）。"""
@@ -1031,61 +1485,21 @@ def main():
 
     print(f"[translate] 开始消费 {args.events} (offset={byte_offset})", flush=True)
 
-    # ── 词库热加载 ──
-    _glossary_path = args.glossary
-    try:
-        _last_glossary_mtime = os.path.getmtime(_glossary_path)
-    except OSError:
-        _last_glossary_mtime = 0.0
-    _glossary_check_counter = 0
-
-    def _try_reload_glossary():
-        nonlocal _last_glossary_mtime, _glossary_check_counter
-        if translator is None:
-            return  # 等待模式:重连成功后 mtime 会被重置强制重灌
-        _glossary_check_counter += 1
-        if _glossary_check_counter % 200 != 0:  # 每 200 次循环检查一次
-            return
-        try:
-            mtime = os.path.getmtime(_glossary_path)
-        except OSError:
-            return
-        if mtime <= _last_glossary_mtime:
-            return
-        try:
-            with open(_glossary_path, "r", encoding="utf-8") as gf:
-                new_glossary = json.load(gf)
-            _base_glossary = new_glossary
-            # 合并临时事件词库
-            _merge_event_glossary()
-            _last_glossary_mtime = mtime
-            total = sum(len(v) for v in translator.glossary.values())
-            print(f"[translate] 词库热加载完成（{total} 条）", flush=True)
-        except Exception as exc:
-            print(f"[translate] 词库加载失败: {exc}", flush=True)
-
-    # ── 目标语言热重载 ──
+    # 目标语言和词库用墙钟限频，空闲、积压时检查间隔相同。
     _last_lang_config_mtime = 0.0
-    _lang_check_counter = 0
-
-    # ── 临时事件词库/场景热重载 ──
-    event_glossary_path = os.path.join(args.out_dir, "event_glossary.json")
-    event_scene_path = os.path.join(args.out_dir, "event_scene.json")
-    _last_event_glossary_mtime = 0.0
-    _event_glossary_check_counter = 0
-    _last_event_scene_mtime = 0.0
-    _event_scene_check_counter = 0
-    # 保存永久词库快照(等待模式下 translator 为 None,先空着 —
-    # 重连成功时主循环会重新初始化并强制重灌词库)
-    _base_glossary = dict(translator.glossary) if translator is not None else {}
-    _event_active = False  # 当前是否有活跃事件
-    _lang_check_counter = 0
+    _next_lang_check = time.monotonic() + 0.5
+    context_paths = (args.glossary, os.path.join(args.out_dir, "event_glossary.json"),
+                     os.path.join(args.out_dir, "event_scene.json"))
+    user_scene = _config_text(lang_cfg, "scene")
+    context_version = None
+    expires_at = None
+    next_context_check = 0.0
 
     def _try_reload_lang():
-        nonlocal _last_lang_config_mtime, _lang_check_counter
-        _lang_check_counter += 1
-        if _lang_check_counter % 200 != 0:
+        nonlocal _last_lang_config_mtime, _next_lang_check, user_scene
+        if time.monotonic() < _next_lang_check:
             return
+        _next_lang_check = time.monotonic() + 0.5
         try:
             mtime = os.path.getmtime(lang_config_path)
         except OSError:
@@ -1095,7 +1509,11 @@ def main():
         try:
             with open(lang_config_path, "r", encoding="utf-8") as lf:
                 cfg = json.load(lf)
-            new_lang = cfg.get("target_lang", "auto")
+            user_scene = _config_text(cfg, "scene")
+            if cli_target:
+                _last_lang_config_mtime = mtime
+                return
+            new_lang = _config_text(cfg, "target_lang") or "auto"
             if new_lang.lower() == "auto":
                 trans_state.target_lang = None
                 print(f"[translate] 目标语言切换: 自动", flush=True)
@@ -1107,200 +1525,99 @@ def main():
         except Exception as exc:
             print(f"[translate] 语言配置加载失败: {exc}", flush=True)
 
-    # ── 临时事件词库合并 ──
-    def _merge_event_glossary():
-        """将 event_glossary 合并到 _base_glossary 上，不修改 _base_glossary。"""
-        if translator is None:
-            return  # 等待模式:重连后强制重灌时再合并
-        event_gloss = {}
+    def _try_reload_context():
+        nonlocal context_version, expires_at, next_context_check
+        if translator is None or time.monotonic() < next_context_check:
+            return
+        next_context_check = time.monotonic() + 0.5
         try:
-            with open(event_glossary_path, "r", encoding="utf-8") as ef:
-                event_gloss = json.load(ef)
-        except (FileNotFoundError, json.JSONDecodeError):
-            pass
-        merged = dict(_base_glossary)
-        merged["en2zh"] = dict(merged.get("en2zh", {}))
-        merged["zh2en"] = dict(merged.get("zh2en", {}))
-        for en, value in event_gloss.get("en2zh", {}).items():
-            if isinstance(value, dict):
-                merged["en2zh"][en] = value.get("translation", en)
-            else:
-                merged["en2zh"][en] = value
-        for zh, value in event_gloss.get("zh2en", {}).items():
-            if isinstance(value, dict):
-                merged["zh2en"][zh] = value.get("translation", zh)
-            else:
-                merged["zh2en"][zh] = value
-        translator.glossary = merged
-
-    # ── 临时事件词库热重载 ──
-    def _try_reload_event_glossary():
-        nonlocal _last_event_glossary_mtime, _event_glossary_check_counter
-        if translator is None:
-            return  # 等待模式:重连后 mtime 重置强制重灌
-        _event_glossary_check_counter += 1
-        if _event_glossary_check_counter % 200 != 0:
-            return
-        try:
-            mtime = os.path.getmtime(event_glossary_path)
-        except OSError:
-            return
-        if mtime <= _last_event_glossary_mtime:
-            return
-        _last_event_glossary_mtime = mtime
-        _merge_event_glossary()
-        total = sum(len(v) for v in translator.glossary.values())
-        event_en = len(translator.glossary.get("en2zh", {})) - len(_base_glossary.get("en2zh", {}))
-        event_zh = len(translator.glossary.get("zh2en", {})) - len(_base_glossary.get("zh2en", {}))
-        if event_en > 0 or event_zh > 0:
-            print(f"[event] 临时词库已加载 (en2zh+{event_en}, zh2en+{event_zh}, 总{total})", flush=True)
-
-    # ── 临时事件场景热重载 ──
-    def _try_reload_event_scene():
-        nonlocal _last_event_scene_mtime, _event_scene_check_counter, _event_active
-        if translator is None:
-            return  # 等待模式:重连后 mtime 重置强制重灌
-        _event_scene_check_counter += 1
-        if _event_scene_check_counter % 200 != 0:
-            return
-        try:
-            mtime = os.path.getmtime(event_scene_path)
-        except OSError:
-            return
-        if mtime <= _last_event_scene_mtime:
-            return
-        _last_event_scene_mtime = mtime
-        try:
-            with open(event_scene_path, "r", encoding="utf-8") as sf:
-                scene_data = json.load(sf)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return
-
-        status = scene_data.get("status", "")
-        if status == "applied":
-            scene_text = scene_data.get("temp_scene_text", "")
-            event_name = scene_data.get("event_name", "")
-            expires_at = scene_data.get("expires_at", "")
-            # 检查 TTL 是否过期
-            if expires_at:
+            stamps = []
+            for path in context_paths:
                 try:
-                    exp = datetime.datetime.fromisoformat(expires_at)
-                    if datetime.datetime.now() > exp:
-                        # TTL 过期，清除事件，直接恢复 base glossary
-                        print(f"[event] 事件 '{event_name}' TTL 过期，清除场景", flush=True)
-                        _event_active = False
-                        set_scene_context("")
-                        translator.glossary = {"en2zh": dict(_base_glossary.get("en2zh", {})),
-                                               "zh2en": dict(_base_glossary.get("zh2en", {}))}
-                        return
-                except ValueError:
-                    pass
-            _event_active = True
-            set_scene_context(scene_text)
-            print(f"[event] 场景已应用: {event_name} → {scene_text[:40]}...", flush=True)
-        elif status == "idle":
-            if _event_active:
-                _event_active = False
-                set_scene_context("")
-                translator.glossary = {"en2zh": dict(_base_glossary.get("en2zh", {})),
-                                       "zh2en": dict(_base_glossary.get("zh2en", {}))}
-                print(f"[event] 事件已清除", flush=True)
+                    stat = os.stat(path)
+                    stamps.append((stat.st_ino, stat.st_mtime_ns))
+                except FileNotFoundError:
+                    stamps.append(None)
+            now = time.time()
+            version = (stamps, user_scene)
+            if version == context_version and (expires_at is None or now < expires_at):
+                return
+            glossary, scene, deadline = _translation_context(context_paths, user_scene, now)
+            set_scene_context(scene)
+            translator.glossary = glossary
+            context_version, expires_at = version, deadline
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError) as exc:
+            print(f"[translate] 词库或场景读取失败，保留上次配置: {exc}", flush=True)
 
     try:
         while True:
             # 等待模式:翻译服务不可达时限频重连,连上自动恢复(重灌
             # 词库 + 补建 worker),用户不用"保存并重启"。
-            if translator is None and \
+            if not source_only and translator is None and \
                     time.monotonic() - last_translator_retry >= TRANSLATOR_RETRY_SEC:
                 last_translator_retry = time.monotonic()
                 translator = _try_build_translator()
                 if translator is not None:
-                    _base_glossary = dict(translator.glossary)
-                    _last_glossary_mtime = 0.0        # 强制重灌词库
-                    _last_event_glossary_mtime = 0.0  # 强制重灌事件词库
+                    context_version = None
                     _start_worker()
 
-            _try_reload_glossary()
             _try_reload_lang()
-            _try_reload_event_glossary()
-            _try_reload_event_scene()
+            _try_reload_context()
             try:
-                fsize = os.path.getsize(args.events)
+                stat = os.stat(args.events)
+                current_id = [stat.st_dev, stat.st_ino]
+                if stat.st_size < observed_size or file_id not in (None, current_id):
+                    byte_offset = observed_size = 0
+                    if worker is not None:
+                        worker.reset_offsets()
+                file_id = current_id
+                if stat.st_size == observed_size:
+                    _flush_state()
+                    if args.once:
+                        break
+                    time.sleep(args.poll_interval)
+                    continue
+                with open(args.events, "rb") as ef:
+                    ef.seek(byte_offset)
+                    # 固定本轮快照，直接按字节分行。中文字符跨批写入时不会被替换。
+                    new_data = ef.read(min(stat.st_size - byte_offset, 1024 * 1024))
             except OSError:
                 if args.once:
                     break
                 time.sleep(args.poll_interval)
                 continue
 
-            if fsize < byte_offset:
-                # 文件被截断/rotate/truncate — 之前累积的 offset 失效。
-                # 重置到文件开头,避免永久卡死。
-                print(f"[translate] events.jsonl was truncated/rotated "
-                      f"(fsize={fsize} < byte_offset={byte_offset}), "
-                      f"resetting offset", flush=True)
-                byte_offset = 0
-                # 也清空 saved state 里的旧 offset,持久层也跟上
-                _flush_state()
-            elif fsize == byte_offset:
-                if args.once:
-                    break
-                time.sleep(args.poll_interval)
+            observed_size = byte_offset + len(new_data)
+            complete = new_data.rfind(b"\n") + 1
+            if not complete:
+                if len(new_data) >= 1024 * 1024:
+                    print("[translate] 跳过过长的事件行", flush=True)
+                    byte_offset = observed_size
+                    _flush_state()
                 continue
-
-            with open(args.events, "rb") as ef:
-                ef.seek(byte_offset)
-                new_data = ef.read()
-                new_byte_offset = ef.tell()
-
-            chunk_text = pending_partial_line + new_data.decode("utf-8", errors="replace")
-            raw_lines = chunk_text.splitlines(keepends=True)
-            pending_partial_line = ""
-
-            for raw_line in raw_lines:
-                if not raw_line.endswith("\n"):
-                    pending_partial_line = raw_line
-                    break
-
-                line = raw_line.strip()
+            new_byte_offset = byte_offset + complete
+            next_offset = byte_offset
+            for line in new_data[:complete].split(b"\n"):
+                line_offset = next_offset
+                next_offset += len(line) + 1
                 if not line:
                     continue
                 try:
                     event = json.loads(line)
-                except json.JSONDecodeError:
+                except (ValueError, UnicodeError):
                     continue
-
+                if not isinstance(event, dict):
+                    continue
                 etype = event.get("event_type")
-
-                # 等待模式:服务不可达期间不翻译(offset 照常推进,不
-                # 积压 — 实时字幕翻旧内容没有意义),但 ASR final 必须
-                # **原文透传** — UI 正式字幕的唯一 commit 通道是
-                # translation_final(OverlayState.applyFinal),之前这里
-                # 直接 continue,以为"字幕区还有 ASR 原文 draft"顶着,
-                # 实际 final 一发 draft 就走清理链,翻译节点不可达时
-                # 用户一个字都看不到。译文发空串:SubtitleCaption 对空
-                # 译文只渲染原文行,连上后自动恢复双语。
+                if etype not in ("final", "partial") or not isinstance(event.get("text"), str):
+                    continue
+                if "seg_start" not in event or "seg_end" not in event:
+                    continue
                 if translator is None:
-                    if etype == "final" and event.get("accepted", False):
-                        src_text = event.get("text", "").strip()
-                        if src_text:
-                            passthrough = {
-                                "event_type": "translation_final",
-                                "source_key": _source_key(event),
-                                "source_update_mode": "no_translator_passthrough",
-                                "source_text": src_text,
-                                "delta_source_text": src_text,
-                                "translated_delta_text": "",
-                                "translated_full_text": "",
-                                "translate_ms": 0,
-                                "shared_prefix_len": 0,
-                                "glossary_hits": [],
-                                "retried": False,
-                                "fallback_reason": "translator_unavailable",
-                            }
-                            with out_lock:
-                                f_trans.write(json.dumps(
-                                    passthrough, ensure_ascii=False) + "\n")
-                                f_trans.flush()
+                    if etype == "final" and event.get("accepted") and event["text"].strip():
+                        reason = "translation_disabled" if not translation_enabled else "translator_unavailable"
+                        f_trans.write(json.dumps(_source_only(event, reason), ensure_ascii=False) + "\n")
+                        f_trans.flush()
                     continue
 
                 # ── partial 事件（partial 模式，异步翻译 + 显示）──
@@ -1308,8 +1625,6 @@ def main():
                     key = _source_key(event)
                     source_text = event.get("text", "").strip()
                     if not source_text:
-                        continue
-                    if partial_cache.get(key, (None,))[0] == source_text:
                         continue
                     worker.dispatch_partial(event, source_text, key)
                     continue
@@ -1322,7 +1637,6 @@ def main():
 
                 key = _source_key(event)
                 # 不用 processed_keys 去重 — ASR 可能对同一段发多个 final（修正）
-                # partial_cache 已经处理了重复翻译的问题
 
                 source_text = event.get("text", "").strip()
                 if not source_text:
@@ -1330,24 +1644,25 @@ def main():
 
                 if is_partial_mode and worker is not None:
                     # 异步：dispatch 给 worker，worker 内部做 classify + translate
-                    worker.dispatch_final(event, source_text, key)
+                    worker.dispatch_final(event, source_text, key, line_offset)
                 else:
                     # 同步：主线程做 classify + translate + write
                     update_info = trans_state.classify(source_text)
                     out_event = trans_state.translate_final(
                         translator, source_text, update_info, event, counts,
                     )
-                    if out_event and out_event.get("event_type") == "translation_error":
-                        with out_lock:
+                    if not out_event or out_event.get("event_type") == "translation_error":
+                        if out_event:
                             f_trans.write(json.dumps(out_event, ensure_ascii=False) + "\n")
-                            f_trans.flush()
-                        _flush_state()
+                        f_trans.write(json.dumps(_source_only(event, "translation_failed"),
+                                                 ensure_ascii=False) + "\n")
+                        f_trans.flush()
                         continue
                     _write_output(event, out_event)
 
             byte_offset = new_byte_offset
             _flush_state()
-            if args.once:
+            if args.once and observed_size >= stat.st_size:
                 break
 
     except KeyboardInterrupt:
@@ -1355,6 +1670,7 @@ def main():
     finally:
         if worker is not None:
             worker.stop()
+        _flush_glossary_meta(args.glossary)
         _flush_state()
         f_trans.close()
         f_zh.close()

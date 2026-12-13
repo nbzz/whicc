@@ -74,11 +74,7 @@ final class BackendLauncher {
             try? Data().write(to: URL(fileURLWithPath: transEventsPath))
         }
 
-        // lang_config.json 默认值:首次启动没有这文件 / 或没 translation_enabled
-        // 字段时,默认 enable translation_enabled = true。
-        // 这样 translate_stream 启动不会因 default-False 立即退出。
-        // 用户在 macui 显式关掉 → LangConfig.save() 写 false → 后续保留
-        // 用户的决定。
+        // 保留用户的翻译开关。新配置默认仅显示本机识别的原文。
         ensureDefaultLangConfig(runDir: runDir)
 
         // 后端进程定义
@@ -93,10 +89,22 @@ final class BackendLauncher {
         // .app/Contents/Resources/bin/audiotee (preBuildScript 拷进去)。
         // 不能用 AppPaths.projectRoot — 打包模式下那是写死的开发机路径,
         // 别人电脑根本不存在。
+        let glossaryDir = AppPaths.glossaryDir
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: glossaryDir, withIntermediateDirectories: true)
+        for name in ["glossary.json", "_glossary_meta.json", "_glossary_control.json", "_glossary_changes.jsonl"] {
+            let old = src + "/" + name
+            let target = glossaryDir + "/" + name
+            if fm.fileExists(atPath: old), !fm.fileExists(atPath: target) {
+                do { try fm.copyItem(atPath: old, toPath: target) }
+                catch { logAndStderr("[glossary] 迁移失败: \(error)") }
+            }
+        }
+
         let audioteePath = (src as NSString).deletingLastPathComponent + "/bin/audiotee"
 
-        // Nemotron 当默认 (Nemotron 英文准 + Qwen3 中文备用,跟 whicc.py --dual-model 默认一致)
-        let defaultModel = "mlx-community/nemotron-3.5-asr-streaming-0.6b"
+        // Nemotron-Streaming 单模型路线
+        let defaultModel = "nvidia/nemotron-3.5-asr-streaming-0.6b"
         let (modelShort, modelBackend) = parseModelDisplay(defaultModel)
 
         let backends: [BackendProc] = [
@@ -108,7 +116,7 @@ final class BackendLauncher {
                     "--models-dir", modelsDir,
                     "--model", defaultModel,
                     "--language", "auto",
-                    "--audio-source", "system",
+                    "--lang-config", runDir + "/lang_config.json",
                     "--audio-bin", audioteePath,
                 ],
                 logName: "whicc.log"
@@ -118,18 +126,12 @@ final class BackendLauncher {
                 args: [
                     "--events", eventsPath,
                     "--out-dir", runDir,
-                    "--glossary", "\(src)/glossary.json",
+                    "--glossary", AppPaths.glossaryPath,
                     // 翻译 URL 全部从 lang_config.json 读 (用户自己在 macui 设置里配)。
                     "--vllm-url", "",
                     "--vllm-fallback-url", "",
                     "--mode", "partial",
                     "--target-lang", "auto",
-                    // 绕过 lang_config.json 的 translation_enabled 检查:
-                    // 用户在 macui 设置里要主动开这个 toggle,但 .app
-                    // 刚启动时 lang_config 可能还没被 UI 写过 → enabled=false
-                    // → translate_stream 立即退。--force-enable 让打包模式
-                    // 下默认就跑翻译,用户在 macui 关掉时再停。
-                    "--force-enable",
                 ],
                 logName: "translate-stream.log"
             ),
@@ -156,8 +158,12 @@ final class BackendLauncher {
         sweeper.arguments = ["-9", "-f", backendPkillPattern]
         sweeper.standardOutput = FileHandle.nullDevice
         sweeper.standardError = FileHandle.nullDevice
-        try? sweeper.run()
-        sweeper.waitUntilExit()
+        do {
+            try sweeper.run()
+            sweeper.waitUntilExit()
+        } catch {
+            logAndStderr("[BackendLauncher] 清理旧进程失败: \(error)")
+        }
 
         _monitorLock.lock()
         _spawnContext = (python: python, src: src, logDir: logDir)
@@ -179,14 +185,6 @@ final class BackendLauncher {
         startProcessMonitor()
 
         // ── 等待 ASR ready → 算总耗时 → 准备 banner ping 文案 ──
-        // ASR 启动后 stdout 会打 "模型就绪。启动系统音频捕获..." (whicc.py:885),
-        // 扫描日志关键词。最多等 1s,1s 内没出现就用 launchEndTime 作为 fallback
-        // (banner 立即收尾;ASR 实际上还要 1-3s 才真 ready,但 banner 已经显示,
-        // 不阻塞 UI)。
-        //
-        // 4 条 init pings 留到 EventWatcher 起来后由 main.swift 调
-        // appendStartupPings(afterLaunch:) 写 — 否则 EventWatcher 启动时
-        // seekToEndOfFile() 会跳过我们刚写的 pings。
         let asrLogPath = logDir + "/whicc.log"
         let asrReadyTime = waitForASRReady(
             logPath: asrLogPath,
@@ -261,15 +259,16 @@ final class BackendLauncher {
     private static var _pendingPings: (runDir: String, asrLabel: String, translationLabel: String, loadSeconds: String)?
 
     /// Parse HF model id → "(short-name, backend-name)"
-    /// - "mlx-community/nemotron-3.5-asr-streaming-0.6b" → ("nemotron-3.5-asr", "nemotron")
-    /// - "mlx-community/Qwen3-ASR-0.6B-4bit"              → ("Qwen3-ASR-0.6B", "qwen3")
+    /// - "nvidia/nemotron-3.5-asr-streaming-0.6b" → ("nemotron-3.5-asr", "nemotron")
     private static func parseModelDisplay(_ modelId: String) -> (String, String) {
         let base = (modelId as NSString).lastPathComponent
         let lower = base.lowercased()
         let backend: String
-        if lower.contains("qwen") { backend = "qwen3" }
-        else if lower.contains("nemotron") || lower.contains("nemo") { backend = "nemotron" }
-        else { backend = "auto" }
+        if lower.contains("nemotron") || lower.contains("nemo") {
+            backend = "nemotron"
+        } else {
+            backend = "auto"
+        }
         return (base, backend)
     }
 
@@ -280,15 +279,18 @@ final class BackendLauncher {
         let cfgPath = runDir + "/lang_config.json"
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return "Hy-MT2-7B (未配置)"
+            return "Off"
         }
+        guard json["translation_enabled"] as? Bool == true else { return "Off" }
         let url = (json["translation_url"] as? String) ?? ""
         let fallback = (json["translation_fallback_url"] as? String) ?? ""
-        if url.isEmpty && fallback.isEmpty { return "Hy-MT2-7B (未配置)" }
+        if url.isEmpty && fallback.isEmpty { return "Off" }
         // 显示 host (去 http:// / https:// / 端口)
         let raw = url.isEmpty ? fallback : url
-        if let host = URL(string: raw)?.host { return "Hy-MT2-7B (\(host))" }
-        return "Hy-MT2-7B"
+        let key = url.isEmpty ? "translation_fallback_model" : "translation_model"
+        let model = (json[key] as? String) ?? ""
+        let host = URL(string: raw.contains("://") ? raw : "http://" + raw)?.host
+        return [model, host ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     /// scan 日志等 "模型就绪" 关键词,带超时。返回 ready 时戳或 fallback 时戳。
@@ -298,13 +300,17 @@ final class BackendLauncher {
         let pollInterval: TimeInterval = 0.1
         let tailBytes: UInt64 = 4096  // 只读文件尾,不每 0.1s 重读整份日志
         while Date() < deadline {
+            _monitorLock.lock()
+            let running = _monitored.first { $0.backend.script == "whicc.py" }?.process.isRunning
+            _monitorLock.unlock()
+            if running != true { break }
             if let fh = FileHandle(forReadingAtPath: logPath) {
                 let size = fh.seekToEndOfFile()
                 fh.seek(toFileOffset: size > tailBytes ? size - tailBytes : 0)
                 let data = fh.readDataToEndOfFile()
                 fh.closeFile()
-                if let tail = String(data: data, encoding: .utf8),
-                   keywords.contains(where: tail.contains) {
+                let tail = String(decoding: data, as: UTF8.self)
+                if keywords.contains(where: tail.contains) {
                     return Date()
                 }
             }
@@ -377,6 +383,10 @@ final class BackendLauncher {
         process.executableURL = URL(fileURLWithPath: python)
         process.arguments = [src + "/" + backend.script] + backend.args
         process.currentDirectoryURL = URL(fileURLWithPath: src)
+        process.environment = ProcessInfo.processInfo.environment.merging(
+            ["PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1",
+             "WHICC_GLOSSARY_DIR": AppPaths.glossaryDir]
+        ) { _, bundled in bundled }
 
         let stdoutPath = logDir + "/" + backend.logName
         let stderrPath = stdoutPath.replacingOccurrences(of: ".log", with: ".err.log")
@@ -402,9 +412,9 @@ final class BackendLauncher {
         let stderrHandle = FileHandle(forWritingAtPath: stderrPath)
         guard let out = stdoutHandle, let err = stderrHandle else {
             fputs("[BackendLauncher] FAILED to open log handles for \(stdoutPath) / \(stderrPath)\n", stderr)
-            // 退路:用 Pipe() 否则 Swift 端崩溃
-            process.standardOutput = Pipe().fileHandleForWriting
-            process.standardError = Pipe().fileHandleForWriting
+            // 无日志时也不能让无人读取的管道阻塞后端
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
             do { try process.run() } catch { return nil }
             return process
         }
@@ -429,51 +439,26 @@ final class BackendLauncher {
         return process
     }
 
-    /// 翻译节点总开关的默认值处理。
-    ///
-    /// 第一次启动打包版 .app 时,lang_config.json 不存在,translate_stream.py
-    /// 读 translation_enabled 缺省为 False 直接退。为避免「双击 .app 没翻译」,
-    /// 这里在没这字段时默认开。
-    ///
-    /// 用户后续在 macui 设置里改过 → LangConfig.save() 写盘 → 字段存在 →
-    /// 这里跳过 (不覆盖用户的决定)。
     private static func ensureDefaultLangConfig(runDir: String) {
         let cfgPath = runDir + "/lang_config.json"
         fputs("[BackendLauncher] ensureDefaultLangConfig \(cfgPath)\n", stderr)
         let url = URL(fileURLWithPath: cfgPath)
 
         var json: [String: Any] = [:]
-        if let data = try? Data(contentsOf: url),
-           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if FileManager.default.fileExists(atPath: cfgPath) {
+            guard let data = try? Data(contentsOf: url),
+                  let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                logAndStderr("[BackendLauncher] 配置读取失败，保留原文件")
+                return
+            }
             json = parsed
-            fputs("[BackendLauncher]   read existing, keys=\(json.keys.sorted())\n", stderr)
-        } else {
-            fputs("[BackendLauncher]   no existing config (or unreadable)\n", stderr)
         }
 
         var modified = false
 
-        // translation_enabled 缺省 → true
-        // 关键:如果已经是 false 也保持 false,尊重用户在 macui 设置里
-        // 显式关掉的决定。只有"完全没这字段"才设默认。
         if json["translation_enabled"] == nil {
-            json["translation_enabled"] = true
+            json["translation_enabled"] = false
             modified = true
-            fputs("[BackendLauncher] default translation_enabled=true (no existing key)\n", stderr)
-        } else if let v = json["translation_enabled"] as? Bool, !v {
-            fputs("[BackendLauncher] translation_enabled=false (user disabled), keeping\n", stderr)
-        } else {
-            fputs("[BackendLauncher] translation_enabled=true (already set), keeping\n", stderr)
-        }
-
-        // translation_fallback_url 缺省 → 不写默认值。
-        // 之前硬编码 "http://localhost:1234",然后 translate_stream 启动时
-        // 把它当已知值处理 → 用户从来没机会在 UI 看到"翻译 URL 是空的"提示。
-        // 现状: 缺省 = 字段不存在,translate_stream 看到空就退出 + 提示
-        // 用户去 macui 设置里配翻译节点。
-        if json["translation_fallback_url"] == nil {
-            // 字段缺失,不主动设,等用户自己填
-            fputs("[BackendLauncher] translation_fallback_url 缺省,跳过 (用户需在 macui 配)\n", stderr)
         }
 
         // audio_source / source_lang / target_lang 默认值
@@ -535,7 +520,7 @@ final class BackendLauncher {
     /// 后端进程的 pkill -f 匹配模式 — terminateBackends(退出清场)和
     /// launchBackendsIfNeeded(启动前清孤儿)共用,避免两处清单不同步。
     private static let backendPkillPattern =
-        "whicc-audio|glossary_refresher|translate_stream|model_downloader|whicc.py"
+        #"/Contents/Resources/src/(glossary_refresher|translate_stream|model_downloader|whicc)\.py([[:space:]]|$)"#
 
     // MARK: - 子进程存活监控
 
@@ -567,6 +552,14 @@ final class BackendLauncher {
     /// 持续性故障不值得每 5s 拉一次,但下载完成后慢速重试能自动恢复)。
     private static let _fastRestarts = 3
     private static let _slowRetryInterval: TimeInterval = 300
+
+    static func signalASR() -> Int32 {
+        _monitorLock.lock()
+        defer { _monitorLock.unlock() }
+        guard let p = _monitored.first(where: { $0.backend.script == "whicc.py" })?.process,
+              p.isRunning else { return -1 }
+        return kill(p.processIdentifier, SIGHUP)
+    }
 
     private static func startProcessMonitor() {
         guard _monitorTimer == nil else { return }
@@ -637,7 +630,7 @@ final class BackendLauncher {
     /// pkill 掉的进程当"死亡"再拉起一个,跟按钮自己 spawn 的撞成
     /// **双实例**,并发写 translation_events.jsonl → 字幕重复交错。
     /// 本方法持监控锁完成 杀旧+respawn+更新注册表,监控全程看到的是
-    /// 一致状态;spawn 参数/日志路径与首次启动完全同款(含 --force-enable)。
+    /// 一致状态;spawn 参数/日志路径与首次启动完全同款。
     ///
     /// 返回 false = 打包模式未启动(dev 模式)或未知脚本,调用方可走
     /// dev 模式的兜底路径。

@@ -25,10 +25,13 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 import threading
 import traceback
+
+from model_state import has_weights
 
 
 # ── 路径常量（与 ModelState 同款） ──────────────────────────
@@ -57,14 +60,13 @@ def _emit_event(event: str, model_id: str, **kwargs):
         **kwargs,
     }
     line = json.dumps(payload, ensure_ascii=False) + "\n"
-    with _progress_lock:
-        try:
-            with open(PROGRESS_FILE, "a", encoding="utf-8") as f:
-                f.write(line)
-                f.flush()
-                os.fsync(f.fileno())
-        except OSError as e:
-            _log(f"emit_event failed: {e}")
+    try:
+        with _progress_lock, open(PROGRESS_FILE, "a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as e:
+        _log(f"emit_event failed: {e}")
 
 
 def _log(msg: str):
@@ -333,7 +335,8 @@ class DownloadTask:
         # 之前只看目录非空就跳过——残缺目录（上次下载失败留下的）会误判为"已存在"，
         # 用户用残缺模型发现质量差但没法重下。
         complete_marker = self.local_path + ".complete"
-        if os.path.exists(complete_marker):
+        if (os.path.isfile(complete_marker) and not os.path.exists(self.local_path + ".downloading")
+                and has_weights(self.local_path)):
             _log(f"模型已存在: {self.local_path}（有 .complete 标记），跳过下载")
             _emit_event("completed", self.model_id, total_bytes=0, skipped=True)
             return
@@ -341,7 +344,7 @@ class DownloadTask:
         # **不再 rmtree** — huggingface_hub 的 local_dir 下载自带断点续传
         # (etag 校验 + .cache 元数据):重下会跳过已完成的分片、续传半截
         # 文件。之前"残缺=删了重来"让取消的代价变成整个模型重下。
-        if os.path.exists(self.local_path) and os.listdir(self.local_path):
+        if os.path.isdir(self.local_path):
             _log(f"模型目录有残留: {self.local_path}，断点续传")
         _emit_event("started", self.model_id)
         self.thread = threading.Thread(
@@ -362,7 +365,7 @@ class DownloadTask:
 
         为什么存在:hf-mirror 的数据面(resolve URL,302→CDN)一直可用,
         但它代理的 HF 专属响应头(x-repo-commit / x-linked-etag)对部分
-        repo(实测 mlx-community/nemotron)丢失,huggingface_hub 1.x 严格
+        repo(实测 nvidia/nemotron)丢失,huggingface_hub 1.x 严格
         校验 → FileMetadataError,整个 snapshot_download 失败;而官方源在
         需要镜像的网络环境里慢到不可用。这里只信任"文件字节数对上
         model_info 宣告的 size",完整性由此校验 + 模型加载时 safetensors
@@ -384,7 +387,10 @@ class DownloadTask:
         for s in info.siblings:
             fname = s.rfilename
             expected = s.size or 0
-            dest = os.path.join(self.local_path, fname)
+            dest = os.path.realpath(os.path.join(self.local_path, fname))
+            root = os.path.realpath(self.local_path)
+            if os.path.commonpath([root, dest]) != root:
+                raise ValueError("模型文件路径越界")
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             if expected > 0 and os.path.exists(dest) \
                     and os.path.getsize(dest) == expected:
@@ -439,6 +445,13 @@ class DownloadTask:
         """实际下载逻辑，在工作线程跑。"""
         try:
             os.makedirs(MODELS_DIR, exist_ok=True)
+            # 新目录可见前先标记，避免 ASR 把正在写入的权重当成手动安装。
+            pending = self.local_path + ".downloading"
+            with open(pending, "w"):
+                pass
+            complete = self.local_path + ".complete"
+            if os.path.isfile(complete):
+                os.remove(complete)
             os.makedirs(self.local_path, exist_ok=True)
 
             from huggingface_hub import snapshot_download, HfApi
@@ -518,8 +531,8 @@ class DownloadTask:
                     if endpoint is None or self.cancelled.is_set():
                         raise
                     # 镜像 hf_hub 失败 → 先试"镜像 resolve 直下"再回退官方。
-                    # 实测 hf-mirror 对部分 repo(如 mlx-community/nemotron)
-                    # 丢 x-repo-commit 等元数据头,huggingface_hub 1.x 报
+                    # 实测 hf-mirror 对部分 repo(如非 nvidia 命名空间下
+                    # 的镜像)丢 x-repo-commit 等元数据头,huggingface_hub 1.x 报
                     # FileMetadataError / LocalEntryNotFoundError — 但数据面
                     # (resolve URL)完全可用(HTTP 206,实测 ~600KB/s)。
                     # 官方源在需要镜像的网络环境里往往龟速(实测 ~2KB/s,
@@ -539,47 +552,18 @@ class DownloadTask:
                             cache_dir=os.path.join(MODELS_DIR, ".cache"),
                             tqdm_class=make_tqdm_class(self.model_id),
                         )
-                # 注:走到这里 = 下载完整结束。即使取消请求恰好在最后
-                # 一个 chunk 之后到达(异常没机会抛),模型也已经下完 —
-                # 正常走 completed 流程(写 .complete),别浪费这次下载。
-                # 之前这里检查 cancelled 直接 return,导致"取消太晚"的
-                # 完整模型不写标记,下次点下载被当残缺目录 rmtree 重下。
-
-                # snapshot_download 返回后统一写 100%（不信任单个文件的 close）
-                if tracker.total_bytes > 0:
-                    _emit_event("progress", self.model_id,
-                                downloaded_bytes=tracker.total_bytes,
-                                total_bytes=tracker.total_bytes,
-                                pct=1.0)
-
-                # 下载完后验证目录是否真的有内容——snapshot_download 内部
-                # 会 catch tqdm 的 __init__ 异常（如 JsonlProgress 缺参数），
-                # 然后"安静地"返回（不抛异常），daemon 误以为成功。
-                # 用目录大小验证：如果 < 1KB，大概率是失败了。
-                final_size = sum(
-                    os.path.getsize(os.path.join(dp, f))
-                    for dp, _, fns in os.walk(self.local_path)
-                    for f in fns
-                )
-                if final_size < 1024:  # < 1KB = 下载失败
-                    _log(f"下载失败: {self.model_id} - 目录为空或过小 ({final_size}B)，"
-                         f"可能是 huggingface_hub 内部异常被吞掉")
-                    _emit_event("failed", self.model_id,
-                                error=f"目录为空或过小 ({final_size}B)，可能模型不存在或网络错误")
-                    # 清理空目录
-                    import shutil
-                    shutil.rmtree(self.local_path, ignore_errors=True)
-                    return
-
-                _emit_event("completed", self.model_id,
-                            total_bytes=final_size)
-                # 创建 .complete 标记文件——下次 start() 看到标记直接跳过
-                # （避免每次都校验目录大小）
-                try:
-                    with open(self.local_path + ".complete", "w") as f:
-                        f.write(str(final_size))
-                except OSError as e:
-                    _log(f"写 .complete 标记失败: {e}")
+                # .cache 里的临时分片也可能有几 GB，不能用它判定下载成功。
+                final_size = 0
+                for folder, dirs, files in os.walk(self.local_path):
+                    if ".cache" in dirs:
+                        dirs.remove(".cache")
+                    final_size += sum(os.path.getsize(os.path.join(folder, f)) for f in files)
+                if not has_weights(self.local_path) or final_size < max(1024, tracker.total_bytes):
+                    raise OSError(f"模型缺少权重或文件不完整 ({final_size}B)")
+                with open(pending, "w") as f:
+                    f.write(str(final_size))
+                os.replace(pending, complete)
+                _emit_event("completed", self.model_id, total_bytes=final_size)
                 _log(f"下载完成: {self.model_id} → {self.local_path}")
             except DownloadCancelled:
                 # 用户取消 — cancelled 事件已在 cancel() 里发过,这里
@@ -613,27 +597,33 @@ class RequestWatcher:
     def __init__(self):
         self.active_downloads: dict[str, DownloadTask] = {}
         self.lock = threading.Lock()
-        self._last_mtime = 0.0
         # 取消后旧线程还没退干净时用户又点了下载 → 请求进这里,
         # cleanup_finished 清掉死线程后自动重放。之前这种请求被
         # "已在下载"静默吞掉,UI 没有任何反馈,看起来像下载按钮卡死。
         self._pending_download: str | None = None
 
     def _read_request(self) -> dict | None:
-        """读 request 文件，返回解析后的 dict 或 None。"""
+        """原子取走请求，避免重启时重复执行，也不删除读取期间的新请求。"""
+        pending = REQUEST_FILE + ".processing"
         try:
-            mtime = os.path.getmtime(REQUEST_FILE)
-        except OSError:
+            os.replace(REQUEST_FILE, pending)
+        except FileNotFoundError:
             return None
-        if mtime <= self._last_mtime:
+        except OSError as e:
+            _log(f"获取 request 失败: {e}")
             return None
-        self._last_mtime = mtime
         try:
-            with open(REQUEST_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
+            with open(pending, encoding="utf-8") as f:
+                req = json.load(f)
+            return req if isinstance(req, dict) else None
+        except (OSError, ValueError) as e:
             _log(f"读 request 失败: {e}")
             return None
+        finally:
+            try:
+                os.remove(pending)
+            except OSError as e:
+                _log(f"清理 request 失败: {e}")
 
     def poll(self):
         """主循环调用一次：检查新请求，分发动作。"""
@@ -642,7 +632,10 @@ class RequestWatcher:
             return
         action = req.get("action", "")
         model_id = req.get("model_id", "")
-        if not model_id:
+        if not isinstance(model_id, str) or not re.fullmatch(r"[\w-][\w.-]*(?:/[\w-][\w.-]*)?", model_id):
+            _log("无效的模型 ID")
+            if isinstance(model_id, str) and model_id:
+                _emit_event("failed", model_id, error="无效的模型 ID")
             return
         with self.lock:
             existing = self.active_downloads.get(model_id)
@@ -731,11 +724,6 @@ def main():
 
     # 单实例:锁 fd 存变量防 GC 关闭(关 fd = 放锁)。
     _lock_fd = _acquire_singleton_lock(os.path.join(OUT_DIR, "model_downloader.lock"))  # noqa: F841
-
-    # 不要在这里清空旧进度文件——BackendLauncher 已经在启动前清空了，
-    # 避免 daemon 重启时误执行上次测试残留的 request。
-    # daemon 启动时只读 request 文件（mtime 检测），
-    # BackendLauncher 负责清理 request + progress 文件。
 
     _log(f"启动守护进程 models_dir={MODELS_DIR} request={REQUEST_FILE}")
 

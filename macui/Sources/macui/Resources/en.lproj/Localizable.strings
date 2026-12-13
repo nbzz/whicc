@@ -33,8 +33,6 @@
 
 /* ===== AppearancePane.swift ===== */
 /* Top header card */
-"默认主题设置" = "Default theme settings";
-"这里改的是默认值 —— 重启 app 后仍然保留。" = "These are defaults — they persist across app restarts.";
 
 /* Font card */
 "字体" = "Font";
@@ -49,7 +47,6 @@
 
 /* Font size card */
 "字号" = "Font size";
-"恢复默认字号（译文 32pt / 源文 18pt）" = "Reset (translation 32pt / source 18pt)";
 "译文" = "Translation";
 "源文" = "Source";
 
@@ -82,8 +79,6 @@
 "弱描边模糊半径" = "Soft stroke blur radius";
 
 /* Opacity card */
-"窗体透明度" = "Window opacity";
-"恢复默认透明度（85%）" = "Reset to default (85%)";
 
 /* ===== ServerPane.swift ===== */
 "服务配置" = "Service configuration";
@@ -156,7 +151,7 @@
 "原文语言(auto = ASR 自动检测;固定后跳过检测)" = "Source language (auto = ASR detects; fixed skips detection)";
 "译文语言(auto = 按源选对:中文→英文,其他→中文)" = "Target language (auto = pick opposite of source: Chinese→English, other→Chinese)";
 "自动检测" = "Auto-detect";
-"切换后需重启后端(whicc.py / translate_stream)生效。" = "Restart the backends (whicc.py / translate_stream) for changes to take effect.";
+"目标语言自动生效。修改原文语言后请重启应用，模型不支持的语言会自动检测。" = "Target language updates automatically. Restart the app after changing the source language. Unsupported languages use auto-detection.";
 
 /* ===== HermesPane.swift ===== */
 "Hermes地址" = "Hermes address";
@@ -166,22 +161,18 @@
 /* ===== ModelPane.swift ===== */
 "本地模型管理" = "Local model management";
 "重扫模型目录" = "Rescan model folder";
-"推荐搭配：识别中文用 Qwen3-ASR,英文用 Nemotron 效果比较好" = "Recommended: Qwen3-ASR for Chinese, Nemotron for English";
+"Nemotron-Streaming 覆盖中英文。中文建议累积更长时间(>= 5s)再切句。" = "Nemotron-Streaming covers both Chinese and English. For Chinese, wait for longer accumulation (>= 5s) before cutting sentences.";
 "存储位置" = "Storage location";
 "在 Finder 中显示" = "Show in Finder";
 "未找到本地模型" = "No local models found";
 "辅助模型" = "Auxiliary models";
 "对齐器等，不参与当前 ASR 槽位" = "Aligners etc.; not part of current ASR slot";
-"中文语音识别 ASR模型，次要模型，在识别为中文和方言时自动启用" = "Chinese speech recognition model — secondary; auto-engaged when source is Chinese or a dialect";
-"非中文语音识别 ASR模型，优先级最高，默认启用该模型" = "Non-Chinese speech recognition model — highest priority; default active model";
 "其他…" = "Other…";
-"mlx-community/" = "mlx-community/";
+"nvidia/" = "nvidia/";
 "（未设置）" = "(not set)";
 "本地未下载" = "Not downloaded locally";
 "下载" = "Download";
 "（推荐）" = "(recommended)";
-"中文 ASR" = "Chinese ASR";
-"非中文 ASR" = "Non-Chinese ASR";
 "当前" = "Active";
 "取消下载" = "Cancel download";
 "准备中…" = "Preparing…";
@@ -273,7 +264,6 @@
 "关闭" = "Close";
 
 /* ===== HUD: button .help() tooltips ===== */
-"字幕窗口背景透明度" = "Subtitle window background opacity";
 "复制全部字幕（译文 / 原文 / 全部）" = "Copy all subtitles (translation / source / all)";
 "缩小字幕" = "Decrease subtitle size";
 "放大字幕" = "Increase subtitle size";
@@ -291,3 +281,30 @@
 "亚洲" = "Asia";
 "欧洲" = "Europe";
 "中东" = "Middle East";
+"回到实时字幕" = "Back to live captions";
+
+"切换音频源" = "Switch audio source";
+"回看字幕" = "Review captions";
+
+"字幕颜色" = "Caption color";
+"双语" = "Bilingual";
+"阅读方式" = "Reading mode";
+"浮窗位置" = "Window position";
+"右上角" = "Top right";
+"底部" = "Bottom";
+"双语顺序" = "Line order";
+"背景不透明度" = "Background opacity";
+"恢复背景" = "Restore background";
+"只留文字" = "Text only";
+"阅读与外观" = "Reading & appearance";
+"恢复阅读默认值" = "Reset reading preferences";
+"恢复默认字号" = "Reset font size";
+"正文字号" = "Article size";
+"等待译文…" = "Waiting for translation…";
+"翻译未开启，可切回双语查看原文" = "Translation is off. Switch to bilingual to read the original.";
+"字幕对齐" = "Caption alignment";
+"左对齐" = "Left";
+"居中" = "Center";
+"术语重复或词库无法写入，请检查后重试。" = "Duplicate term or unable to save the glossary. Check the entry and try again.";
+"词库写入失败，请检查文件后重试。" = "Could not save the glossary. Check the file and try again.";
+"事件操作失败，请重试。" = "The event request failed. Please try again.";

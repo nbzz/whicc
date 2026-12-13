@@ -206,7 +206,7 @@ for a in d['assets']:
 "
 ```
 
-**期望**：`whicc-v0.2.0.dmg` ~150-200 MB（UDZO 压缩后；whicc.app 自身 566 MB 含 Python venv mlx/numpy/scipy）
+**期望**：`whicc-v0.2.0.dmg` ~200-300 MB（UDZO 压缩后；whicc.app 自身 700 MB 含 Python venv + PyTorch）
 
 ### 5.3 验证 SHA256 校验和有效
 
@@ -244,7 +244,7 @@ open build/dist/whicc-0.1.1.dmg
 # 拖一次 whicc.app 到 /Applications 试装，再删掉
 ```
 
-**为什么 `-size 700m` 而不是更小**：whicc.app 包含完整 Python venv（含 mlx/numpy/scipy 等 ML 库），自身 566 MB。700m 留 ~25% 余量。
+**为什么 `-size 700m` 而不是更小**：whicc.app 包含完整 Python venv（含 PyTorch 等 ML 库），自身 ~700 MB。700m 留 ~25% 余量。
 
 ---
 

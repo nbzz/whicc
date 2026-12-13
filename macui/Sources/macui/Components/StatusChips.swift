@@ -4,11 +4,12 @@ import SwiftUI
 /// translation reachability, and Hermes reachability. Mirrors the
 /// legacy overlay's persistent chips.
 ///
-/// The ASR chip merges two concerns: backend name (Nemotron / Qwen3)
-/// and audio source icon (speaker for system audio, mic for built-in
-/// mic). Clicking the chip cycles between system audio and mic — the
-/// change is written to lang_config.json + a SIGHUP is sent to whicc.py
-/// which hot-swaps the active AudioSource without restarting ASR.
+/// The ASR chip shows the active backend name (Nemotron-Streaming,
+/// single-model route) and audio source icon (speaker for system
+/// audio, mic for built-in mic). Clicking the chip cycles between
+/// system audio and mic — the change is written to lang_config.json +
+/// a SIGHUP is sent to whicc.py which hot-swaps the active
+/// AudioSource without restarting ASR.
 ///
 /// Note: we previously had a separate `AudioSourceController.swift`
 /// that forked the audio subprocess; that predated the `src/audio.py`
@@ -86,6 +87,7 @@ struct StatusChips: View {
     /// We use the same logic as asrTint for parity (single source of
     /// truth for ASR lifecycle cues).
     private var asrDot: Color {
+        if state.statusText != nil, state.statusColor == .red { return .red }
         if state.statusText != nil, state.statusColor == .orange {
             return .orange
         }
@@ -96,10 +98,9 @@ struct StatusChips: View {
         // Mid model-switch the backend name fades to the target
         // so the user can see which model is loading.
         if let s = state.statusText, state.statusColor == .orange {
-            if s.contains("Qwen3") { return "→ Qwen3" }
             if s.contains("Nemotron") { return "→ Nemotron" }
         }
-        return state.asrBackend == "qwen3" ? "Qwen3" : "Nemotron"
+        return state.asrBackend == "nemotron" ? "Nemotron" : "Nemotron"
     }
 
     private var asrHelpText: String {
@@ -126,17 +127,21 @@ struct StatusChips: View {
     // MARK: Translation chip
 
     private var translationLabel: String {
-        if langConfig.translationUrl.isEmpty { return "Local" }
-        let url = langConfig.translationUrl
-            .replacingOccurrences(of: "http://", with: "")
-            .replacingOccurrences(of: "https://", with: "")
-        if url.hasPrefix("127.") || url.hasPrefix("localhost") { return "Local" }
-        if let host = url.split(separator: ":").first { return String(host) }
-        return "LAN"
+        guard langConfig.translationEnabled else { return "Off" }
+        let raw = useFallback ? langConfig.translationFallbackUrl : langConfig.translationUrl
+        guard !raw.isEmpty else { return "Off" }
+        let host = URL(string: LangConfig.normalizeServiceBase(raw))?.host ?? "LAN"
+        return host.hasPrefix("127.") || host == "localhost" ? "Local" : host
+    }
+
+    private var useFallback: Bool {
+        langConfig.translationUrl.isEmpty ||
+            (langConfig.translationReachable == false && langConfig.translationFallbackReachable == true)
     }
 
     private var translationDot: Color {
-        switch langConfig.translationReachable {
+        guard langConfig.translationEnabled else { return .gray }
+        switch useFallback ? langConfig.translationFallbackReachable : langConfig.translationReachable {
         case .some(true):  return .green
         case .some(false): return .red
         case .none:        return .gray

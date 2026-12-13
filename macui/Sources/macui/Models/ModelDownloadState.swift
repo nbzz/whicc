@@ -69,82 +69,65 @@ final class ModelDownloadState: ObservableObject {
     private static let completionRetention: TimeInterval = 2.0
 
     private let stateFileURL: URL
-    private var pollThread: Thread?
-    private var isPolling: Bool = false
+    private let pollQueue = DispatchQueue(label: "whicc.ModelDownloadState", qos: .utility)
+    private var pollTimer: DispatchSourceTimer?
 
     /// 上次读到的文件 byte offset。增量读时跳过已读部分，
     /// 避免每次都从头读整个 JSONL（文件可能几 MB，3 秒一次全读会卡 UI）。
     /// 每次 reload 维护这个值；文件被截断/重写时回退到 0。
     private var lastReadOffset: UInt64 = 0
+    private var lastFileID: ino_t?
 
     init(stateFile: URL = URL(fileURLWithPath: AppPaths.runDir + "/model_download.jsonl")) {
         self.stateFileURL = stateFile
     }
 
-    /// 启动后台轮询线程（3 秒一次读 JSONL）
+    deinit { pollTimer?.cancel() }
+
     func startPolling() {
-        guard pollThread == nil else { return }
-        isPolling = true
-        let thread = Thread { [weak self] in
-            let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-                self?.reload()
-            }
-            RunLoop.current.add(timer, forMode: .default)
-            RunLoop.current.run()
-        }
-        thread.name = "ModelDownloadState.poll"
-        thread.qualityOfService = .utility
-        pollThread = thread
-        thread.start()
+        guard pollTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: pollQueue)
+        timer.schedule(deadline: .now(), repeating: 0.5, leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in self?.reload() }
+        pollTimer = timer
+        timer.resume()
     }
 
     func stopPolling() {
-        isPolling = false
-        pollThread?.cancel()
-        pollThread = nil
+        pollTimer?.cancel()
+        pollTimer = nil
     }
 
-    deinit {
-        // Thread 不支持直接 cancel，让 RunLoop 自然结束
-        isPolling = false
-    }
 
-    /// 触发下载请求：写 <runDir>/model_download_request.json
-    /// Python daemon 轮询这个文件来启动下载
     func requestDownload(modelId: String) {
-        let requestFile = URL(fileURLWithPath: AppPaths.runDir + "/model_download_request.json")
-        let payload: [String: String] = [
-            "action": "download",
-            "model_id": modelId,
-            "ts": String(Int(Date().timeIntervalSince1970)),
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: .prettyPrinted) else {
-            return
-        }
-        try? data.write(to: requestFile, options: .atomic)
+        request("download", modelId: modelId)
     }
 
-    /// 触发取消下载：写同样的 request 文件但 action=cancel
     func requestCancel(modelId: String) {
-        let requestFile = URL(fileURLWithPath: AppPaths.runDir + "/model_download_request.json")
-        let payload: [String: String] = [
-            "action": "cancel",
-            "model_id": modelId,
-            "ts": String(Int(Date().timeIntervalSince1970)),
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: .prettyPrinted) else {
-            return
+        request("cancel", modelId: modelId)
+    }
+
+    private func request(_ action: String, modelId: String) {
+        let directory = stateFileURL.deletingLastPathComponent()
+        let requestFile = directory.appendingPathComponent("model_download_request.json")
+        let payload = ["action": action, "model_id": modelId, "ts": String(Int(Date().timeIntervalSince1970))]
+        do {
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            try data.write(to: requestFile, options: .atomic)
+        } catch {
+            downloads[modelId] = Self.parseEvent(modelId: modelId,
+                eventDict: ["event": "failed", "error": error.localizedDescription])
         }
-        try? data.write(to: requestFile, options: .atomic)
     }
 
     /// 重新加载：从 JSONL 读最新事件。
     /// 增量读：只读 lastReadOffset 之后的字节，避免大文件全读卡 UI。
     /// 后台线程调用，需要 hop 到主线程写 @Published。
     private func reload() {
-        let update = Self.readNewEvents(from: stateFileURL, lastOffset: lastReadOffset)
+        let update = Self.readNewEvents(from: stateFileURL, lastOffset: lastReadOffset, lastFileID: lastFileID)
         if let update = update {
             lastReadOffset = update.newOffset
+            lastFileID = update.fileID
             // 合并到已有字典（不替换整个字典）
             // 注意：self.downloads 是 actor-isolated 的 @Published，
             // 在后台线程读它没问题（读不要 actor），但写要在主线程。
@@ -164,8 +147,11 @@ final class ModelDownloadState: ObservableObject {
                 // 每次 reload 都检查一遍，避免过期项长期占 UI。
                 self.cleanupFinished(retention: Self.completionRetention)
             }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.cleanupFinished(retention: Self.completionRetention)
+            }
         }
-        // update == nil 表示文件未变或读取失败，不做任何事
     }
 
     /// 清理已过期的完成/失败/取消项（保留期已过）。
@@ -191,58 +177,40 @@ final class ModelDownloadState: ObservableObject {
         let newEvents: [ParsedEvent]
         let newOffset: UInt64
         let resetFromStart: Bool
+        let fileID: ino_t
     }
 
-    /// 增量读 JSONL：从 lastOffset 开始读新追加的字节，解析为 events
+    // 以打开的文件为准。未写完的行留到下次读取，包括跨两次写入的中文字符。
     private static func readNewEvents(
-        from url: URL,
-        lastOffset: UInt64
+        from url: URL, lastOffset: UInt64, lastFileID: ino_t?
     ) -> ReadResult? {
-        let fm = FileManager.default
-        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-              let fileSize = attrs[.size] as? UInt64 else {
-            return nil
-        }
-        // 文件被截断/重写（如 daemon 重启）→ 重置 offset，从头读
-        let (readOffset, resetFromStart): (UInt64, Bool)
-        if fileSize < lastOffset {
-            readOffset = 0
-            resetFromStart = true
-        } else {
-            readOffset = lastOffset
-            resetFromStart = false
-        }
-        if fileSize == readOffset {
-            // 文件未变，没新事件
-            return ReadResult(newEvents: [], newOffset: readOffset, resetFromStart: resetFromStart)
-        }
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return nil
-        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        do {
-            try handle.seek(toOffset: readOffset)
-        } catch {
-            return nil
-        }
-        let newData: Data
-        do {
-            newData = try handle.readToEnd() ?? Data()
-        } catch {
-            return nil
-        }
-        // 解析新行
-        guard let newText = String(data: newData, encoding: .utf8) else {
-            return ReadResult(newEvents: [], newOffset: fileSize, resetFromStart: resetFromStart)
-        }
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0 else { return nil }
+        let reset = lastFileID != info.st_ino || UInt64(info.st_size) < lastOffset
+        let offset = reset ? 0 : lastOffset
         var events: [ParsedEvent] = []
-        for line in newText.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard let lineData = line.data(using: .utf8),
-                  let event = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                  let modelId = event["model_id"] as? String else { continue }
-            events.append(ParsedEvent(modelId: modelId, dict: event))
+        var consumed = 0
+        do {
+            try handle.seek(toOffset: offset)
+            if let data = try handle.read(upToCount: 1024 * 1024) {
+                if let newline = data.lastIndex(of: 0x0A) {
+                    consumed = newline + 1
+                    for line in data.prefix(consumed).split(separator: 0x0A) {
+                        guard let event = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                              let modelId = event["model_id"] as? String else { continue }
+                        events.append(ParsedEvent(modelId: modelId, dict: event))
+                    }
+                } else if data.count == 1024 * 1024 {
+                    consumed = data.count
+                }
+            }
+        } catch {
+            return nil
         }
-        return ReadResult(newEvents: events, newOffset: fileSize, resetFromStart: resetFromStart)
+        return ReadResult(newEvents: events, newOffset: offset + UInt64(consumed),
+                          resetFromStart: reset, fileID: info.st_ino)
     }
 
     /// 把 JSONL event dict 转成 DownloadState。
@@ -263,7 +231,7 @@ final class ModelDownloadState: ObservableObject {
             return DownloadState(
                 modelId: modelId,
                 status: .downloading,
-                pct: eventDict["pct"] as? Double ?? 0,
+                pct: min(1, max(0, eventDict["pct"] as? Double ?? 0)),
                 downloadedBytes: eventDict["downloaded_bytes"] as? Int64 ?? 0,
                 totalBytes: eventDict["total_bytes"] as? Int64 ?? 0,
                 error: nil
@@ -301,13 +269,5 @@ final class ModelDownloadState: ObservableObject {
         default:
             return nil
         }
-    }
-
-    /// 读整个 JSONL 文件，按 modelId 聚合最新状态。
-    /// 文件可能很大（几 MB），用 line-by-line 读取。
-    /// 第一阶段：mock 数据，等 Python daemon 接上后改成真实读取。
-    private static func readAllEvents(from url: URL) -> [String: DownloadState] {
-        // 不再使用——由 readNewEvents 增量读替代，避免大文件全读卡 UI。
-        return [:]
     }
 }

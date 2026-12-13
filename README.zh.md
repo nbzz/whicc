@@ -50,7 +50,7 @@
 ## ✨ 核心特性
 
 - **🛡️ 翻译兜底** — 看外语视频时,屏幕永远有字幕,心里永远有底，你本机/家中的算力永远在服务。
-- **🖥️ 纯本地算力ASR和翻译 ** — Nemotron-3.5-ASR (非中文) + Qwen3-ASR (中文) 在 Apple Silicon (MLX) 上跑。**音频不出本机**,不依赖任何云端转写服务。
+- **🖥️ 本机语音识别** — Nemotron-3.5-ASR (多语言,含中文和英文) 在 Apple Silicon (PyTorch / MPS) 上跑。**音频不出本机**,不依赖任何云端转写服务。
 - **🌐 覆盖大多数语言** — 翻译后端用 Tencent Hy-MT2,支持中/英/日/德/法/西/俄/韩/阿/葡/意 等几十种语言任意互译,小语种也兜得住。
 - **🔌 翻译服务由你提供** — whicc 自己不带翻译模型,你需要装 [LM Studio](https://lmstudio.ai/) 加载翻译模型(可以是本机 Mac、家里 Windows、局域网任何机器)。模型越大,翻译越好。
 - **🪟 SwiftUI 浮岛字幕** — 浮窗自动隐藏/唤起,中英文自动切换。macOS 26 上是 Liquid Glass 液态玻璃,macOS 15 上退化为系统磨砂材质。
@@ -63,7 +63,7 @@
 
 | 类型 | 要求 |
 |---|---|
-| OS | **macOS 15+** (mlx 官方 wheel 提供 `macosx_15_0_arm64`;macOS 26 上有完整 Liquid Glass 视觉) |
+| OS | **macOS 15+** (PyTorch 提供 `macosx_15_0_arm64` wheels;macOS 26 上有完整 Liquid Glass 视觉) |
 | 芯片 | **Apple Silicon** (M1 / M2 / M3 / M4 / M5) |
 | 磁盘 | 首次启动设置页下载 ASR 模型,约 **2 GB** |
 | Python | 3.13 (用于源码开发模式,普通用户用 .app 无需) |
@@ -71,7 +71,7 @@
 **翻译服务(必须 — 想要译文就必须装)**
 
 whicc 自己不带翻译模型。翻译功能依赖外部 LM Studio / vLLM 节点提供 OpenAI 兼容 HTTP 接口。
-没有它,屏幕上**只会一直显示 draft 字幕(滚动的部分识别结果),不会变成正式字幕,也不会进入历史列表**。
+关闭翻译、没有配置服务或节点不可达时，应用仍会显示原文字幕，定稿后可在历史列表里查看。
 
 准备翻译服务(必须做这一步,否则没有翻译):
 
@@ -96,7 +96,7 @@ whicc 自己不带翻译模型。翻译功能依赖外部 LM Studio / vLLM 节�
 
 1. **下载 ASR 模型** — HuggingFace 自动下载,需要通畅的网络环境
 2. **准备翻译服务** — 在本机或局域网任何一台机器上装 [LM Studio](https://lmstudio.ai/),加载翻译模型(`tencent/Hy-MT2-1.8B-GGUF` 或更大),启动 OpenAI 兼容 server
-3. **填翻译服务 URL** — 例 `http://192.168.1.10:1234`(本机填 `http://localhost:1234`),模型名填 LM Studio 实际加载的 ID
+3. **启用翻译** — 选择「外置算力优先」，填写节点地址和模型名，点击「保存并重启翻译服务」。只看原文可跳过第 2、3 步。
 4. **开始看视频** — 打开任意外语视频/直播,字幕自动叠加
 
 ### 开发者(从源码跑)
@@ -110,9 +110,8 @@ whicc 自己不带翻译模型。翻译功能依赖外部 LM Studio / vLLM 节�
 ```
 系统音频 / 麦克风 (ScreenCaptureKit / mic)
         ↓  16kHz PCM chunks
-   whicc.py (ASR)                    ← 本地 Apple Silicon MLX
-   ├─ Qwen3-ASR-0.6B  (中文)
-   └─ Nemotron-3.5-ASR (英文, two-pass correction)
+   whicc.py (ASR)                    ← 本地 Apple Silicon PyTorch / MPS
+   └─ Nemotron-3.5-ASR (多语言 streaming, two-pass correction)
         ↓  /tmp/whicc-out/events.jsonl        (partial + final 字幕事件)
    translate_stream.py               ← LM Studio / vLLM HTTP
         ↓  /tmp/whicc-out/translation_events.jsonl
@@ -132,11 +131,10 @@ whicc 自己不带翻译模型。翻译功能依赖外部 LM Studio / vLLM 节�
 
 | 用途 | 模型 | 支持 |
 |---|---|---|
-| ASR 识别 | Nemotron-3.5-ASR | 英文 + 自动检测 (中/日/韩/西/德/法 等) |
-| ASR 识别 | Qwen3-ASR-0.6B | 中文 + 多种方言 |
+| ASR 识别 | Nemotron-3.5-ASR | 多语言 streaming:中文 + 英文 + 自动检测 (日/韩/西/德/法 等) |
 | 翻译 | Tencent Hy-MT2 | **33 种语言任意互译** (中/英/日/德/法/西/俄/韩/阿/葡/意/荷/越/泰/印尼 等) |
 
-默认以 Nemotron 启动,检测到 CJK 字符占比 >30% 时自动切到 Qwen3。
+Nemotron 同时覆盖中文和英文,无需按语言切换后端。
 
 ---
 
@@ -144,10 +142,10 @@ whicc 自己不带翻译模型。翻译功能依赖外部 LM Studio / vLLM 节�
 
 第一次启动翻译默认关闭。在 macui 设置面板(齿轮):
 
-1. **服务配置 → 启用翻译** 打开
+1. 在**服务配置**中选择**外置算力优先**
 2. **主 URL** 填 LM Studio 地址(例 `http://192.168.1.10:1234`)
 3. **备用 URL** 填本机 fallback(例 `http://localhost:1234`)
-4. **模型名** 填 LM Studio 实际加载的模型 ID
+4. **模型名** 填 LM Studio 实际加载的模型 ID，点击**保存并重启翻译服务**
 
 配置文件 `/tmp/whicc-out/lang_config.json`:
 
@@ -160,7 +158,7 @@ whicc 自己不带翻译模型。翻译功能依赖外部 LM Studio / vLLM 节�
 }
 ```
 
-主 URL 不通自动 fallback,全挂时字幕窗体显示"翻译服务不可用",draft 部分识别结果继续滚动(没有译文,也不会进历史列表)。
+主节点不可达时会尝试备用节点。启动时如果两个节点均不可用，应用先显示原文，每 15 秒重试连接。
 
 ### 目标语言切换
 
@@ -217,8 +215,7 @@ MIT License — 见 [LICENSE](LICENSE)。
 
 第三方组件(详见 [NOTICE](NOTICE)):
 - **AudioTee** (MIT, by Nick Payne) — 编译进 `bin/audiotee` 的 macOS 系统音频采集
-- **Qwen3-ASR** (Apache 2.0) — 中文 ASR 模型
-- **Nemotron 3.5 ASR** (NVIDIA Open Model License) — 英文 ASR 模型
+- **Nemotron 3.5 ASR** (NVIDIA Open Model License) — 多语言 ASR 模型
 - **Tencent Hy-MT2** (Tencent Model License) — 翻译模型(在 LM Studio / vLLM 中加载)
 
 ---
@@ -234,10 +231,9 @@ MIT License — 见 [LICENSE](LICENSE)。
 
 ## 🙏 致谢
 
-- [mlx-audio](https://github.com/Blaizzy/mlx-audio) — Apple Silicon MLX 推理框架
+- [HuggingFace Transformers](https://huggingface.co/docs/transformers) — Nemotron 模型加载 + 流式推理
 - [Tencent Hy-MT2](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF) — 翻译模型
 - [NVIDIA Nemotron](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) — ASR 模型
-- [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-4bit) — ASR 模型
 - [LM Studio](https://lmstudio.ai/) — 本地 LLM 运行器
 
 ---

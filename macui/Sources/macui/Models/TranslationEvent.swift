@@ -12,6 +12,7 @@ struct TranslationEvent: Decodable, Equatable, Sendable {
     let deltaSourceText: String?
     let translatedDeltaText: String?
     let translatedFullText: String?
+    let stableTranslatedPrefix: String?
     let translateMs: Double?
     let sharedPrefixLen: Int?
     let glossaryHits: [String]?
@@ -22,6 +23,7 @@ struct TranslationEvent: Decodable, Equatable, Sendable {
     let text: String?
     let status: String?
     let statusColor: String?
+    let audioSource: String?
     // streaming-translation fields. Present on token-level
     // translation_partial events emitted by translate_stream.py
     // while a translation is in flight (one event per token).
@@ -37,6 +39,7 @@ struct TranslationEvent: Decodable, Equatable, Sendable {
         case deltaSourceText = "delta_source_text"
         case translatedDeltaText = "translated_delta_text"
         case translatedFullText = "translated_full_text"
+        case stableTranslatedPrefix = "stable_translated_prefix"
         case translateMs = "translate_ms"
         case sharedPrefixLen = "shared_prefix_len"
         case glossaryHits = "glossary_hits"
@@ -46,6 +49,7 @@ struct TranslationEvent: Decodable, Equatable, Sendable {
         case text
         case status
         case statusColor = "status_color"
+        case audioSource = "audio_source"
         case isStreamingToken = "is_streaming_token"
         case streamingPiece = "streaming_piece"
     }

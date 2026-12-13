@@ -76,6 +76,17 @@ enum SubtitleFont: Hashable {
         }
     }
 
+    /// 汉字回退字体和部分自选字体的行高比西文大。
+    var lineHeightRatio: CGFloat {
+        switch self {
+        case .rounded: return 1.30
+        case .serif: return 1.45
+        case .systemFont(let name):
+            guard let font = NSFont(name: name, size: 100) else { return 1.30 }
+            return max(1.30, (font.ascender - font.descender + font.leading) / 100)
+        }
+    }
+
     /// Build a `Font` at the given point size and weight.
     func font(size: CGFloat, weight: Font.Weight = .regular) -> Font {
         switch self {

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Seven-color accent swatch group. The HUD only offers the seven
+/// Accent swatch group. The HUD only offers the
 /// presets — the `.custom` case (full color picker) is a Settings-only
 /// affordance because the HUD has no place to render a `ColorPicker`.
 struct AccentSwatchGroup: View {
@@ -15,7 +15,7 @@ struct AccentSwatchGroup: View {
     }
 
     var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 1) {
             ForEach(presets) { candidate in
                 Button {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -23,21 +23,20 @@ struct AccentSwatchGroup: View {
                     }
                 } label: {
                     Circle()
-                        .fill(candidate.accent.opacity(style == candidate ? 0.95 : 0.42))
-                        .frame(width: 10, height: 10)
+                        .fill(candidate.accent)
+                        .frame(width: 11, height: 11)
                         .overlay {
-                            Circle()
-                                .stroke(
-                                    style == candidate
-                                        ? Color.white.opacity(0.6)
-                                        : Color.white.opacity(0.18),
-                                    lineWidth: 0.8
-                                )
+                            if style == candidate {
+                                Circle().stroke(.white, lineWidth: 1.4).padding(-2.5)
+                            }
                         }
-                        .contentShape(Circle())
+                        .frame(width: 17, height: 20)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(candidate.label)
+                .accessibilityLabel(candidate.label)
+                .accessibilityAddTraits(style == candidate ? .isSelected : [])
             }
         }
         .padding(.horizontal, 6)

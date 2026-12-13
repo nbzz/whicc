@@ -3,14 +3,12 @@ import SwiftUI
 /// Centralized tokens for layout, spacing, radius, and shadow.
 enum Palette {
     // Window
-    // minWidth 500 = HUD 7 个控件 (~480pt) + 各 10pt 留白。
-    static let minWindowWidth: CGFloat = 500
-    // minHeight 68 = 1 行 committed 字幕 + 一行高度。
-    //   HUD 和 draft 在此高度自动隐藏,窗口拉高时回来。
+    // 最窄档只保留常用操作，左侧给系统窗口按钮留位。
+    static let minWindowWidth: CGFloat = 360
     static let minWindowHeight: CGFloat = 68
-    // defaultHeight 100 = HUD (~70pt) + 一行 committed (~30pt)。
-    //   用户仍能拖到 minWindowHeight。
-    static let defaultWindowHeight: CGFloat = 100
+    // 首次启动能同时看到上一句、当前双语和下一句预览。
+    static let defaultWindowHeight: CGFloat = 232
+    static let windowButtonsWidth: CGFloat = 86
 
     // Backwards-compat aliases used in a few spots.
     static let minWidth: CGFloat = minWindowWidth
@@ -29,21 +27,6 @@ enum Palette {
     // HUD control sizing
     static let controlHeight: CGFloat = 22
 
-    // Stage
-    // 显示三层(history + committed + draft)的最小 contentH。
-    //   160pt → 窗体 ≥ 230pt 显示 history。
-    static let historyMinVisible: CGFloat = 160
-    // 显示 draft 的最小 contentH(独立于 minWindowHeight)。
-    //   90pt → 默认窗体 100pt 不显示 draft;拖到窗体 ≥ 160pt 才出现。
-    static let draftMinVisible: CGFloat = 90
-    static let sourceMinVisible: CGFloat = 62
-    static let historyMaxHeight: CGFloat = 1200
-
-    // History row opacity decay
-    static let historyBaseOpacity: Double = 0.45
-    static let historyOpacityStep: Double = 0.06
-    static let historyMinOpacity: Double = 0.15
-
     // Shadow (for subtitle text legibility)
     static let textShadowRadius: CGFloat = 16
     static let textShadowSoftRadius: CGFloat = 4
@@ -51,7 +34,7 @@ enum Palette {
     // Glass overlay tints
     static let plateBorder: Color = .white.opacity(0.12)
     static let plateInner: Color = .white.opacity(0.05)
-    static let plateTint: Color = .black.opacity(0.18)
+    static let plateTint: Color = .black.opacity(0.46)
     static let plateShadow: Color = .black.opacity(0.30)
 
     // HUD text colors (always explicit white-tinted for guaranteed contrast)
@@ -65,22 +48,40 @@ enum Palette {
     static let controlSelected: Color = .white.opacity(0.18)
 }
 
-// MARK: - Subtitle text coloring policy
-//
-// The slider only controls background opacity. The subtitle text color
-// is always the user-picked accent (or white when the accent theme is
-// `.theater`). The background is what changes, not the text — that
-// keeps the user's color choice stable while they tune see-through.
-//
-// The accent-vs-white decision is based on the `OverlayStyle` (the
-// user explicitly chose a white theme), not on the slider position.
+/// 只控制文字。背景完全由窗口绘制，透明时保留用户指定的字色。
+struct CaptionInk: Equatable {
+    let primary: Color
+    let secondary: Color
+    let history: Color
+    let darkText: Bool
 
-extension OverlayState {
-    /// `true` when the background is mostly transparent — used as a
-    /// legacy hint for code that still wants to bump shadow opacity
-    /// based on background transparency. The new shadow opacity is
-    /// user-controlled via Settings (see `strongShadowOpacity` /
-    /// `softShadowOpacity` properties), so this property is now only
-    /// used in fallback paths.
-    var hasLowBackground: Bool { bgOpacity < 0.22 }
+    init(accent: Color, opacity: CGFloat, custom: Bool, increasedContrast: Bool) {
+        let rgb = NSColor(accent).usingColorSpace(.sRGB) ?? .white
+        darkText = custom && Self.luminance(rgb) < 0.17
+        if darkText {
+            primary = accent
+            secondary = Color(white: 0.18)
+            history = Color(white: 0.27)
+        } else {
+            // 饱和蓝、紫和红在黑底上偏暗。保留色相，只提亮到可读范围。
+            var adjusted = rgb
+            let minimum: CGFloat = increasedContrast ? 0.63 : 0.43
+            for _ in 0..<12 {
+                if Self.luminance(adjusted) >= minimum { break }
+                adjusted = adjusted.blended(withFraction: 0.10, of: .white) ?? .white
+            }
+            primary = opacity < 0.5 ? accent : Color(nsColor: adjusted)
+            secondary = Color(white: increasedContrast ? 0.96 : 0.82)
+            history = Color(white: increasedContrast ? 0.88 : 0.69)
+        }
+    }
+
+    static func luminance(_ color: NSColor) -> CGFloat {
+        func linear(_ value: CGFloat) -> CGFloat {
+            value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        let rgb = color.usingColorSpace(.sRGB) ?? .white
+        return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent)
+            + 0.0722 * linear(rgb.blueComponent)
+    }
 }

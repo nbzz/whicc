@@ -1,5 +1,7 @@
 import SwiftUI
 
+private let flushServerFields = Notification.Name("whicc.flushServerFields")
+
 /// Translation host configuration. Renders translation URL + model name
 /// + 自动翻译开关. Matches the 频道/配置 style — no inset
 /// group chrome, just floating rounded cards on a white panel.
@@ -54,8 +56,12 @@ struct ServerPane: View {
                 // 距离:超过 track 中点 → 切到右段,反之左段。释放时吸附。
                 TranslationModeRow(
                     isOn: langConfig.translationEnabled,
-                    onChange: { langConfig.setTranslationEnabled($0) }
+                    onChange: { enabled in
+                        langConfig.setTranslationEnabled(enabled)
+                        if AppPaths.isBundledApp { onSaveAndRestart() }
+                    }
                 )
+                .disabled(restartInFlight)
                 // 解释开关的实用价值:开=算力由远端节点承担,本机
                 // 只做识别+渲染,CPU/GPU/内存压力大幅降低。明确 fallback 行为:
                 // 远端不可达时自动回退本机 LM Studio,用户无需手动干预。
@@ -101,7 +107,7 @@ struct ServerPane: View {
                         set: { langConfig.setTranslationFallbackUrl($0) }
                     ),
                     reachable: langConfig.translationFallbackReachable,
-                    refresh: { langConfig.detectTranslationFallback() },
+                    refresh: { langConfig.fetchRemoteModels(fallback: true) },
                     help: "检测翻译回退节点",
                     debounce: true,
                     label: "本机翻译服务地址，如Lm studio:http://127.0.0.1:1234",
@@ -109,8 +115,7 @@ struct ServerPane: View {
                     // fetchRemoteModelsFallback 永远不会自动触发,模型
                     // 下拉框停在假 loading,"本机模型名"没法选。
                     onCommit: {
-                        langConfig.detectTranslationFallback()
-                        langConfig.fetchRemoteModelsFallback()
+                        if langConfig.translationEnabled { langConfig.fetchRemoteModels(fallback: true) }
                     }
                 )
                 // 本机节点 API key(可选)。多数本机 LM Studio 裸跑不需要;
@@ -124,13 +129,12 @@ struct ServerPane: View {
                         set: { langConfig.setTranslationFallbackApiKey($0) }
                     ),
                     reachable: nil,
-                    refresh: { langConfig.detectTranslationFallback() },
+                    refresh: { langConfig.fetchRemoteModels(fallback: true) },
                     help: "本机节点鉴权 key,改完自动重新探测",
                     debounce: true,
                     label: "本机 API key（可选）",
                     onCommit: {
-                        langConfig.detectTranslationFallback()
-                        langConfig.fetchRemoteModelsFallback()
+                        if langConfig.translationEnabled { langConfig.fetchRemoteModels(fallback: true) }
                     }
                 )
                 // 本机回退模型名称：fallback URL 上跑的模型。
@@ -145,7 +149,7 @@ struct ServerPane: View {
                     current: langConfig.translationFallbackModel,
                     fetched: langConfig.remoteModelsFallbackFetched,
                     models: langConfig.remoteModelsFallback,
-                    onFetch: { langConfig.fetchRemoteModelsFallback() },
+                    onFetch: { langConfig.fetchRemoteModels(fallback: true) },
                     onPick: { langConfig.setTranslationFallbackModel($0) },
                     label: "本机模型名称（可手动输入）",
                     urlIsEmpty: langConfig.translationFallbackUrl.isEmpty
@@ -158,13 +162,12 @@ struct ServerPane: View {
                         set: { langConfig.setTranslationUrl($0) }
                     ),
                     reachable: langConfig.translationReachable,
-                    refresh: { langConfig.detectTranslation() },
+                    refresh: { langConfig.fetchRemoteModels() },
                     help: "检测翻译节点",
                     debounce: true,
                     label: "外置算力翻译模型服务地址",
                     onCommit: {
-                        langConfig.detectTranslation()
-                        langConfig.fetchRemoteModels()
+                        if langConfig.translationEnabled { langConfig.fetchRemoteModels() }
                     }
                 )
                 // 外置节点 API key(可选)— vLLM --api-key / 云端网关场景。
@@ -176,13 +179,12 @@ struct ServerPane: View {
                         set: { langConfig.setTranslationApiKey($0) }
                     ),
                     reachable: nil,
-                    refresh: { langConfig.detectTranslation() },
+                    refresh: { langConfig.fetchRemoteModels() },
                     help: "外置节点鉴权 key,改完自动重新探测",
                     debounce: true,
                     label: "外置 API key（可选）",
                     onCommit: {
-                        langConfig.detectTranslation()
-                        langConfig.fetchRemoteModels()
+                        if langConfig.translationEnabled { langConfig.fetchRemoteModels() }
                     }
                 )
                 // 远端模型名称：发到 vLLM / LM Studio 的 /v1/chat/completions
@@ -286,65 +288,28 @@ struct ServerPane: View {
                         help: "译文语言(auto = 按源选对:中文→英文,其他→中文)"
                     )
                 }
-                Text("切换后需重启后端(whicc.py / translate_stream)生效。")
+                Text("目标语言自动生效。修改原文语言后请重启应用，模型不支持的语言会自动检测。")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
         }
-        // 进入外接翻译模型页面时,主动测连通性 + 拉模型列表 ——
-        // 用户反馈"不点击刷新按钮就不显示当前生效那行"是反逻辑:
-        // 想要常驻显示当前实际走的路线,所以 onAppear 时**主动**探测一次,
-        // translationStatusRow 立即有数据可显示。
-        //
-        // didInitialDetect 守卫避免每次切走再回来都重打,view 重建
-        // (@State 重置) 时才会再测。
-        //
-        // 主 URL + fallback URL 都要处理:
-        //   - URL 非空 → detectTranslation 测连通性 + fetchRemoteModels 拉列表
-        //   - URL 空 → 都不做 (下拉框显式显示"请先填写地址",status 行也隐藏)
-        // refresh 按钮触发重测,保留给"我刚改完配置想再确认"场景。
         .onAppear {
-            guard !didInitialDetect else { return }
+            guard !didInitialDetect, langConfig.translationEnabled else { return }
             didInitialDetect = true
-            if !langConfig.translationUrl.isEmpty {
-                langConfig.detectTranslation()
-                langConfig.fetchRemoteModels()
-            }
-            if !langConfig.translationFallbackUrl.isEmpty {
-                langConfig.detectTranslationFallback()
-                langConfig.fetchRemoteModelsFallback()
-            }
+            refreshNodes()
         }
-        // 注意:跟之前的版本比,这里不再"故意不带 .onAppear"。review #15
-        // 的意见是不要在每次 onAppear 都打请求,所以加了 didInitialDetect
-        // 守卫——只在 view 实例首次出现时打一次。view 重建(@State 重置)
-        // 时才会再测,这正是用户预期的"刷新页面=重新探测"。
+        .onChange(of: langConfig.translationEnabled) { _, enabled in
+            if enabled { refreshNodes() }
+        }
     }
 
-    /// 显示 fallback 链当前实际生效的 URL，让用户一眼看到翻译服务的
-    /// 健康状态。逻辑跟 Python VLLMBackend._pick_healthy() 对齐：
-    /// 首个 reachable URL 胜出。
-    ///
-    /// **常驻显示** —— URL 已填后总是显示一行:
-    ///   - **翻译未启用** (translationEnabled == false) → "当前生效:本地"
-    ///     (不管 URL 可达性如何 — 既然关了翻译,可达性就无关)
-    ///   - 翻译已启用 + 已探测 (main / fb 至少一个非 nil) → 显示具体状态
-    ///     (绿勾/橙警示/红警示,跟 URL)
-    ///   - 翻译已启用 + 未探测 (nil/nil,URL 已填但 onAppear detect 还没回来)
-    ///     → "探测中"灰
-    ///   - URL 全空 → 不显示 (避免满屏灰色 dot)
-    /// 用户反馈:不点刷新按钮也常驻显示当前实际走的路线,所以 onAppear
-    /// 会**主动**触发 detect — 不需要点 refresh。
-    ///
-    /// 之前 bug:translationEnabled == false 时仍显示 "外置算力 + 回退未触发"
-    /// — 误导用户,因为翻译根本没在跑(translate_stream 启动时检查
-    /// translation_enabled == false 会直接退出,无翻译事件流)。
+    private func refreshNodes() {
+        langConfig.fetchRemoteModels()
+        langConfig.fetchRemoteModels(fallback: true)
+    }
+
     @ViewBuilder
     private var translationStatusRow: some View {
-        // 翻译关闭 (slider 切到"本地算力") → 永远显示"当前生效:本地",
-        // 不管 translation_url 可达性 — 既然翻译都没启用,
-        // "外置"和"回退未触发"都是误导。SwiftUI 自动按 langConfig 变化
-        // 重渲染,用户切 slider 立即看到状态切换。
         if !langConfig.translationEnabled {
             HStack(spacing: 6) {
                 Image(systemName: "minus.circle.fill")
@@ -395,7 +360,7 @@ struct ServerPane: View {
                         .font(.caption)
                         .foregroundColor(.orange)
                 }
-            } else if main == false && fb == false {
+            } else if main == false && (fb == false || langConfig.translationFallbackUrl.isEmpty) {
                 // 都不可达 — 红色警示
                 HStack(spacing: 6) {
                     Image(systemName: "xmark.octagon.fill")
@@ -428,8 +393,9 @@ struct ServerPane: View {
                         .font(.caption)
                         .foregroundColor(.red)
                 }
+            } else if langConfig.translationUrl.isEmpty && langConfig.translationFallbackUrl.isEmpty {
+                Text("请先填写翻译服务地址").font(.caption).foregroundStyle(.secondary)
             } else {
-                // main == nil && fb == nil → 还没探测完成,显示"探测中"
                 HStack(spacing: 6) {
                     Image(systemName: "circle.dotted")
                         .foregroundColor(.gray)
@@ -448,6 +414,7 @@ struct ServerPane: View {
     ///   - restartResult = .success / .failure
     /// 成功提示 2 秒后自动清掉 (避免一直占着 UI 视觉空间)。
     private func onSaveAndRestart() {
+        NotificationCenter.default.post(name: flushServerFields, object: nil)
         restartInFlight = true
         restartResult = nil
         // 重启内部有 pkill / Thread.sleep。放到 detached task 里跑，
@@ -457,8 +424,9 @@ struct ServerPane: View {
             // pkill+spawn 会跟存活监控的自动拉起撞成双实例(并发写
             // translation_events → 字幕重复)。dev 模式(监控未启动,
             // restartBackend 返回 false)走旧的 pkill+spawn 兜底。
-            let success = BackendLauncher.restartBackend(script: "translate_stream.py")
-                || BackendShutdown.restartTranslateStream()
+            let success = AppPaths.isBundledApp
+                ? BackendLauncher.restartBackend(script: "translate_stream.py")
+                : BackendShutdown.restartTranslateStream()
             await MainActor.run {
                 restartInFlight = false
                 restartResult = success
@@ -699,7 +667,13 @@ private struct DebouncedHostRow: View {
             Image(systemName: icon)
                 .foregroundColor(.secondary)
                 .frame(width: 16)
-            TextField(placeholder, text: $draft)
+            Group {
+                if icon == "key" {
+                    SecureField(placeholder, text: $draft)
+                } else {
+                    TextField(placeholder, text: $draft)
+                }
+            }
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
                 .padding(.horizontal, 10)
@@ -713,7 +687,12 @@ private struct DebouncedHostRow: View {
                         .stroke(Color.primary.opacity(0.10), lineWidth: 0.5)
                 )
                 .onChange(of: draft) { _, newValue in
-                    scheduleCommit(newValue)
+                    if newValue != modelText {
+                        scheduleCommit(newValue)
+                    } else {
+                        pendingCommit?.cancel()
+                        pendingCommit = nil
+                    }
                 }
             // dot 已删:见 PlainHostRow 注释
             Button(action: refresh) {
@@ -742,12 +721,17 @@ private struct DebouncedHostRow: View {
                 draft = newModelText
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: flushServerFields)) { _ in
+            pendingCommit?.cancel()
+            pendingCommit = nil
+            if initialized && draft != modelText { modelSetter.wrappedValue = draft }
+        }
         .onDisappear {
             // 切走时取消待执行的 commit task，立即 flush 当前草稿，
             // 避免用户输入到一半切走丢失。
             pendingCommit?.cancel()
             pendingCommit = nil
-            if draft != modelText {
+            if initialized && draft != modelText {
                 modelSetter.wrappedValue = draft
                 onCommit?()
             }
@@ -822,10 +806,15 @@ struct DebouncedModelField: View {
                     draft = newValue
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: flushServerFields)) { _ in
+                pendingCommit?.cancel()
+                pendingCommit = nil
+                if initialized && draft != current { onCommit(draft) }
+            }
             .onDisappear {
                 pendingCommit?.cancel()
                 pendingCommit = nil
-                if draft != current { onCommit(draft) }
+                if initialized && draft != current { onCommit(draft) }
             }
     }
 

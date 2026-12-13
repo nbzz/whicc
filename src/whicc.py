@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""whicc - 系统音频实时语音识别,nemotron / qwen3 streaming 直出原文
+"""whicc - 系统音频实时语音识别, Nemotron-Streaming 0.6B 逐 token 直出原文
+
+走 HuggingFace nvidia/nemotron-3.5-asr-streaming-0.6b 原版 (PyTorch +
+transformers)，从 AudioRing 读取音频并增量输出字幕。
 
 用法:
-    python3 whicc.py [--save-wav DIR] [--dump-raw] [--dump-filtered] [--stats]
-    python3 whicc.py --run-id v6_001 --events-jsonl runs/v6_001/events.jsonl --output-text runs/v6_001/final.txt \
-        --min-chunk-sec 2.0 --max-chunk-sec 4.5 --overlap-sec 0.5 ...
+    python3 whicc.py --audio-source system --audio-bin ./bin/audiotee
+    python3 whicc.py --audio-source mic
+    python3 whicc.py --audio-source segdir  # 离线评估入口
 """
 import sys
 import os
@@ -19,11 +22,11 @@ import hashlib
 import threading
 import signal
 import queue as queue_mod
-from collections import Counter
+from collections import Counter, deque
+from typing import NamedTuple
 import numpy as np
 
 # --------------- 配置 ---------------
-import sys
 
 # 让 python3 /path/to/src/whicc.py 这种直接调用方式能 import 同目录的
 # config.py / audio.py。
@@ -31,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # HF 镜像加速(设置页"下载加速"开关):whicc.py 的模型加载在本地缺模型
 # 时会走 huggingface_hub 下载 fallback。HF_ENDPOINT 在 huggingface_hub
-# **import 时**固化,必须在任何 hf/mlx_audio import 之前设好。
+# **import 时**固化,必须在任何 hf import 之前设好。
 try:
     with open("/tmp/whicc-out/lang_config.json", encoding="utf-8") as _f:
         if json.load(_f).get("hf_mirror_enabled"):
@@ -39,58 +42,35 @@ try:
 except (OSError, json.JSONDecodeError):
     pass
 
-from config import SEG_DIR, SAMPLE_RATE, BYTES_PER_SAMPLE, SEG_DURATION_SEC
+from config import (SEG_DIR, SAMPLE_RATE, BYTES_PER_SAMPLE, SEG_DURATION_SEC,
+                    ABBREV_BEFORE_DOT)
 # audiotee 路径：项目内 ./bin/audiotee（持久化,不会像 /tmp 那样被清掉）。
 # 之前用的 /tmp/whicc-audio/.build/debug/whicc-audio 路径,二进制
 # 容易被系统清理,导致字幕链断。现在改用 ./bin/audiotee,跟 livecaption
 # (six-ddc/livecaption) 的设计一致——单文件 Python 进程,内部多线程,
 # 音频采集跟 ASR 通过 queue.Queue 解耦。
 AUDIO_BIN = "./bin/audiotee"
-# 默认 ASR 模型: nemotron streaming (中英共用,英文效果更准;中文会自动切 qwen3)
-DEFAULT_MODEL = "mlx-community/nemotron-3.5-asr-streaming-0.6b"
+# ASR: only Nemotron-Streaming (HuggingFace nvidia 原版, PyTorch 推理)
+DEFAULT_MODEL = "nvidia/nemotron-3.5-asr-streaming-0.6b"
 # 兼容老的项目内 models/ 路径（仅做兜底，新代码用 --models-dir 走
 # ~/Library/Application Support/whicc/models/）。保留以防用户从老
 # 启动脚本启动时崩——但默认指向不存在的相对路径，强制使用 --models-dir。
 MODEL_DIR = os.path.join(os.path.dirname(__file__), "..", "models")
-QWEN3_MODEL = "mlx-community/Qwen3-ASR-0.6B-4bit"  # 中文备用 ASR
 
 from model_state import (  # noqa: E402  (放在常量后避免循环 import)
-    read_model_state,
-    resolve_model_id, resolve_models_dir, resolve_chinese_model_id,
+    has_weights, read_model_state,
+    resolve_model_id, resolve_models_dir,
 )
 
-# 模型预设：不同模型的最佳默认参数
-# max_chunk 兜底值: Qwen3 streaming 用 12s, nemotron streaming 用 15s。
+# 模型预设：Nemotron streaming 的最佳默认参数。
 MODEL_PRESETS = {
-    "Qwen3-ASR":  {"no_speech": 0.50, "min_chunk": 2.0, "max_chunk": 12.0},
     "nemotron":   {"no_speech": 0.50, "min_chunk": 2.0, "max_chunk": 15.0},
 }
 
-def _detect_backend(model_path: str) -> str:
-    """检测模型后端类型：'nemotron' 或 'qwen3'。"""
-    name = os.path.basename(model_path).lower()
-    if "nemotron" in name:
-        return "nemotron"
-    return "qwen3"
-
 def _is_model_complete(local_path: str) -> bool:
-    """本地模型目录是否完整可用。
+    """手动拷贝的权重仍可使用，下载中的半截权重不能启动识别。"""
+    return not os.path.exists(local_path + ".downloading") and has_weights(local_path)
 
-    残缺目录(下载中断留下的 config/tokenizer 但没有权重)用
-    os.path.isdir 判定会被当成有效模型 → load_model 抛
-    "No weight files found" → 整个 ASR 链路起不来。判定标准:
-    - model_downloader.py 下载成功后写的 <dir>.complete 标记;或
-    - 目录里有权重文件(safetensors/npz — 兼容用户手工拷贝的模型)。
-    """
-    if not os.path.isdir(local_path):
-        return False
-    if os.path.exists(local_path + ".complete"):
-        return True
-    try:
-        names = os.listdir(local_path)
-    except OSError:
-        return False
-    return any(n.endswith((".safetensors", ".npz")) for n in names)
 
 # 自适应 chunk (对齐 livecaption 策略,2026-06-28)
 #   min=2.0, soft_max=8.0, max=20.0 (兜底), punct=0.6s, silence=1.2s
@@ -105,7 +85,7 @@ def _is_model_complete(local_path: str) -> bool:
 #   - 中文场景: ASR 容易"幻觉"句末标点 (3s 仅 10-15 字时频繁误判),需要更长阈值
 #   PUNCT_END_MIN_CHUNK_SEC_EN / _ZH 在 probe ASR 拿到 language 后动态选。
 PUNCT_END_MIN_CHUNK_SEC_EN = 3.0   # 英文 (Nemotron 在英文 streaming 上 3s 标点可靠)
-PUNCT_END_MIN_CHUNK_SEC_ZH = 5.0   # 中文 (Qwen3-ASR 中文 streaming 需要更多上下文)
+PUNCT_END_MIN_CHUNK_SEC_ZH = 5.0   # 中文 streaming 需要更多 context 才稳
 STRONG_END_PUNCT = "。！？.!?"   # 强句末标点: 切这里一定是完整句
 # 中文额外字符数校验: 标点出现位置的前一个字符往前数 >= 12 字符才算完整句。
 # 短句 (< 12 字) 即使末尾有 `。` 也疑似 ASR 幻觉 (e.g. "美联。" 3 字就是截断)。
@@ -179,17 +159,17 @@ CORRECTIONS = {
 
 # 句首重复词清理 (ASR streaming 偶尔会重复短语)
 SENTENCE_START_REPEATS = [
-    r'^(I said,?\s+I said,?\s+)',
-    r'^(and so,?\s+and so,?\s+)',
-    r'^(but you know,?\s+but you know,?\s+)',
-    r'^(so,?\s+so,?\s+so,?\s+)',
+    r'^(I said,?\s+)I said,?\s+',
+    r'^(and so,?\s+)and so,?\s+',
+    r'^(but you know,?\s+)but you know,?\s+',
+    r'^(so,?\s+)so,?\s+so,?\s+',
 ]
 
 def postprocess(text: str) -> str:
     """修正常见 ASR 转写错误"""
     # 句首重复清理
     for pattern in SENTENCE_START_REPEATS:
-        text = re.sub(pattern, lambda m: m.group(1)[len(m.group(1))//2:], text, flags=re.IGNORECASE)
+        text = re.sub(pattern, r"\1", text, flags=re.IGNORECASE)
 
     words = text.split()
     fixed = []
@@ -231,114 +211,64 @@ def is_hallucination(text: str) -> bool:
                 return True
     return False
 
-# --------------- Nemotron / Qwen3 ---------------
+# --------------- Nemotron ASR ---------------
 # (曾经这里有 save_wav — 每次推理先把 float32 量化成 int16 写临时 WAV
 # 再让模型读回。现在音频数组直传 generate(见 do_transcribe),整条管线
 # 零磁盘往返,且保留 float32 全精度,不再有 int16 量化损失。)
 
-_qwen3_model = None  # 预加载的 Qwen3 模型（懒初始化）
-
 # 启动期模型加载错误（RepositoryNotFoundError / 网络 / disk） — 用这
-# 个标记告诉 main() "模型加载失败,切回 Nemotron 默认"。
+# 个标记告诉 main() "模型加载失败"。
 _model_load_failed = False
 _model_load_error_msg = ""
 
 
-def _get_qwen3_model(model_path: str):
-    """懒加载 Qwen3 ASR 模型，只加载一次。失败时把全局 _model_load_failed 置上,
-    main() 会回退到 Nemotron 默认而不是让进程 crash 掉。"""
-    global _qwen3_model, _model_load_failed, _model_load_error_msg
-    if _qwen3_model is None:
-        from mlx_audio.stt import load_model
-        try:
-            _qwen3_model = load_model(model_path)
-        except Exception as e:
-            _model_load_failed = True
-            _model_load_error_msg = f"Qwen3 model load failed: {model_path} - {e}"
-            print(f"[model-load] {_model_load_error_msg}", file=sys.stderr, flush=True)
-            raise
-    return _qwen3_model
-
-
-def _unload_qwen3():
-    global _qwen3_model
-    _qwen3_model = None
-
-
-def _async_load_model(which: str, model_path: str, ready_event: threading.Event):
-    """后台线程：加载模型，完成后 warmup（避免第一次推理编译 Metal kernel 卡住）"""
-    try:
-        if which == "qwen3":
-            _get_qwen3_model(model_path)
-            _warmup_model(model_path, "qwen3")
-        else:
-            _get_nemotron_model(model_path)
-            _warmup_model(model_path, "nemotron")
-    except Exception as e:
-        print(f"[lang-switch] 异步加载失败: {e}", file=sys.stderr, flush=True)
-    finally:
-        ready_event.set()
-
-
-def _warmup_model(model_path: str, which: str) -> None:
-    """对刚加载的模型做一次空推理 warmup（吸收 Metal kernel 编译延迟）。
-    数组直传,不经临时 WAV。"""
-    samples = np.zeros(int(SAMPLE_RATE * 0.5), dtype=np.float32)
-    try:
-        if which == "qwen3":
-            _do_transcribe_qwen3(samples, language="auto", model_path=model_path)
-        else:
-            _do_transcribe_nemotron(samples, language="auto", model_path=model_path)
-    except Exception:
-        pass
-
-
 def do_transcribe(audio, language: str = "en",
-                  model: str = DEFAULT_MODEL,
-                  backend: str = "nemotron") -> dict:
-    """转录（非流式）。backend: 'nemotron' 或 'qwen3'。
+                  model: str = DEFAULT_MODEL) -> dict:
+    """旧 sync API — 仅 segdir 离线评估入口会调, 走一次性 offline 推理。
 
-    audio: WAV 路径(str) 或 float32 mono 16kHz 的 np.ndarray —
-    两个后端的 generate 都原生支持数组输入(Nemotron 收 mx.array,
-    Qwen3 直接收 ndarray),数组直传省掉"每次推理先写 WAV 再读回"
-    的磁盘往返(探针每 0.6s 一次)。
+    live 模式已经走 NemotronStreamRunner token streaming 路径, 不会再调这个。
     """
-    if backend == "qwen3":
-        return _do_transcribe_qwen3(audio, language=language, model_path=model)
-    return _do_transcribe_nemotron(audio, language=language, model_path=model)
+    return _segdir_transcribe(audio, language=language, model_path=model)
 
 
-def _do_transcribe_qwen3(audio, language: str = "en", model_path: str = "") -> dict:
-    """Qwen3 ASR 转录。audio: WAV 路径或 float32 16kHz ndarray
-    (Qwen3ASRModel.generate 原生接受 ndarray,采样率假定 16k 与
-    load_audio 默认一致)。"""
-    m = _get_qwen3_model(model_path)
-    r = m.generate(audio, language=language, verbose=False)
+def _segdir_transcribe(audio, language: str = "auto", model_path: str = "") -> dict:
+    """segdir 离线评估专用:对一段完整音频跑一次 model.generate。
 
-    text = r.text.strip() if r.text else ""
-    # Qwen3 返回 language=['en']（列表），取第一个 — 但这个字段经常不准 (e.g. 中文
-    # audio 仍返回 "en"),需要从文本字符判断。
-    raw_lang = r.language[0] if isinstance(r.language, list) else (r.language or language)
-    if language in ("auto", ""):
-        # auto 模式下从文本判断: cjk > 30% → zh,否则用 raw_lang / "en"
-        cjk_count = sum(1 for c in text if "一" <= c <= "鿿")
-        if cjk_count > max(3, len(text) * 0.3):
-            lang = "zh"
-        else:
-            lang = "en" if raw_lang in ("auto", "") else raw_lang
+    不走 streaming — 一次性跑完拿完整文本 + token 级 sentences。文本里
+    的 language 由 CJK 占比推断 (跟旧的 _do_transcribe_nemotron 一致)。
+
+    audio: float32 16kHz mono ndarray (segdir 模式从段文件读出的格式)。
+    """
+    import torch
+    bundle = _nemotron_bundle
+    if bundle is None:
+        # 调用方应该先 _load_nemotron_hf — 这里 lazy load 兜底
+        if not model_path:
+            model_path = DEFAULT_MODEL
+        bundle = _load_nemotron_hf(model_path)
+    model, processor, device, dtype = bundle
+
+    # audio 永远是 float32 16kHz ndarray (segdir 模式从段文件读出的格式)。
+    # 历史曾支持 WAV 路径, 已删 — scipy 依赖也跟着去掉了。
+
+    inputs = processor(
+        audio, sampling_rate=processor.feature_extractor.sampling_rate,
+        is_streaming=False, language=language or "auto", return_tensors="pt",
+    ).to(device, dtype=dtype)
+    # 传张量走离线编码。生成器专用于定长流式块，整段音频会触发首帧长度校验。
+    with torch.inference_mode():
+        out = model.generate(**inputs)
+    sequences = getattr(out, "sequences", out)
+    text = processor.tokenizer.decode(sequences[0], skip_special_tokens=True).strip()
+
+    # language 推断 (CJK 比例)
+    if language not in ("auto", ""):
+        detected_lang = language.split("-")[0].lower()
     else:
-        # 显式指定了 language (e.g. "zh"),信任用户配置
-        lang = "en" if raw_lang in ("auto", "") else raw_lang
-    segs = r.segments or []
-
-    # Qwen3 segments 没有 avg_logprob/compression_ratio/no_speech_prob
-    # 用文本长度和 segment 数量做粗略估计
-    avg_lp = -0.3 if text else -99    # Qwen3 没有 logprob，给个合理的默认值
-    avg_cr = 0.0
-    avg_nsp = 0.0 if text else 1.0
-
-    return {"text": text, "language": lang, "avg_logprob": avg_lp,
-            "avg_compression": avg_cr, "no_speech_prob": avg_nsp}
+        cjk_count = sum(1 for c in text if "一" <= c <= "鿿")
+        detected_lang = "zh" if cjk_count > max(3, len(text) * 0.3) else "en"
+    return {"text": text, "language": detected_lang, "avg_logprob": -0.3,
+            "avg_compression": 0.0, "no_speech_prob": 0.0, "sentences": []}
 
 
 
@@ -362,81 +292,455 @@ def filter_result(result: dict) -> tuple:
         return REJECT_HALLUCINATION, None
     return None, postprocess(text)
 
-# --------------- Nemotron ASR ---------------
+# 全局 bundle = (model, processor, device, dtype)。懒加载。
+_nemotron_bundle: tuple | None = None
 
-_nemotron_model = None
+
+def _load_nemotron_hf(model_path: str, *, live=False) -> tuple:
+    """实时 MPS 优先半精度，CPU 和离线评估保留模型原始精度。"""
+    global _nemotron_bundle
+    if _nemotron_bundle is not None:
+        return _nemotron_bundle
+    from transformers import AutoModelForRNNT, AutoProcessor  # noqa: F401
+    import torch
+    print(f"[model-load] loading {model_path} (HF transformers)", flush=True)
+    processor = AutoProcessor.from_pretrained(model_path)
+    # 默认 lookahead=3 (= 320ms), 跟 stream_asr_eof_drain.py 一致
+    if hasattr(processor, "set_num_lookahead_tokens"):
+        try:
+            processor.set_num_lookahead_tokens(3)
+        except Exception:
+            pass
+    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    fast = live and device == "mps" and os.getenv("WHICC_ASR_PRECISION", "").lower() != "fp32"
+    for dtype in ((torch.float16, torch.float32) if fast else (torch.float32,)):
+        # 从原始权重重载，不能把已降精度的模型再转回 float32。
+        model = AutoModelForRNNT.from_pretrained(model_path, dtype=torch.float32)
+        try:
+            model.to(device=device, dtype=dtype).eval()
+            if live and device == "mps":
+                _warmup_nemotron((model, processor, device, dtype))
+        except (RuntimeError, TypeError, ValueError) as exc:
+            if dtype == torch.float32:
+                raise
+            print(f"[model-load] 半精度初始化失败，改用单精度: {exc}", flush=True)
+            del model
+            continue
+        _nemotron_bundle = (model, processor, device, dtype)
+        print(f"[model-load] device={device} dtype={dtype} sample_rate={processor.feature_extractor.sampling_rate}", flush=True)
+        return _nemotron_bundle
+
+
+def _warmup_nemotron(bundle) -> None:
+    """用静音首块检查当前精度并预热 Metal 内核。"""
+    model, processor, device, dtype = bundle
+    import torch
+    samples = np.zeros(int(SAMPLE_RATE * 0.5), dtype=np.float32)
+    inputs = processor(
+        samples, sampling_rate=processor.feature_extractor.sampling_rate,
+        is_streaming=True, is_first_audio_chunk=True,
+        language="auto", return_tensors="pt",
+    ).to(device, dtype=dtype)
+    first_chunk = inputs.input_features[:, :processor.num_mel_frames_first_audio_chunk, :]
+
+    def first_only():
+        yield first_chunk
+
+    with torch.inference_mode():
+        model.generate(input_features=first_only(), **{
+            k: v for k, v in inputs.items() if k != "input_features"
+        }, max_new_tokens=1)
+    print("[model-load] warmup done", flush=True)
+
 
 def _unload_nemotron():
-    global _nemotron_model
-    _nemotron_model = None
+    """清空 bundle (热重启 / 卸载模型用)。"""
+    global _nemotron_bundle
+    _nemotron_bundle = None
 
-def _get_nemotron_model(model_path: str):
-    """懒加载 Nemotron ASR 模型。失败时同样置 _model_load_failed。"""
-    global _nemotron_model, _model_load_failed, _model_load_error_msg
-    if _nemotron_model is None:
-        from mlx_audio.stt import load_model
+
+def _prompt_language(processor, requested):
+    """界面保存小写语言代码，模型使用 zh-CN 等区分大小写的键。"""
+    supported = {key.lower(): key for key in processor.prompt_dictionary}
+    code = requested.lower().replace("_", "-")
+    if code == "zh":
+        code = "zh-cn"
+    if code not in supported:
+        print(f"[asr] 模型不支持 {requested}，使用自动检测", flush=True)
+    return supported.get(code, "auto")
+
+
+class StreamUpdate(NamedTuple):
+    text: str
+    sample: int
+    reason: str = ""
+
+
+def _caption_streamer(runner):
+    """保留 HF 的分词和中日韩字符处理，直接投递给主线程。"""
+    from transformers import TextStreamer
+
+    class CaptionStreamer(TextStreamer):
+        last_change = 0
+        after_pause = False
+
+        def put(self, value):
+            # RNN-T 的空白帧没有文字，重复解码整个会话会越来越慢。
+            if value.numel() == 1 and value.item() == runner.model.config.blank_token_id:
+                return
+            self.last_change = runner.processed_samples
+            runner.waiting_for_word = True
+            super().put(value)
+
+        def _publish(self, text, reason=""):
+            if self.after_pause:
+                # 上句已按停顿提交。后到的标点不能变成下一句的开头，保留 .5 等小数。
+                text = re.sub(r"^\s*(?:[。！？!?，,；;：:]+|\.(?![.0-9]))\s*", "", text)
+                if text.strip():
+                    self.after_pause = False
+            if text or reason:
+                runner._token_queue.put(StreamUpdate(text, runner.processed_samples, reason))
+
+        def on_finalized_text(self, text, stream_end=False):
+            self._publish(text)
+
+        def flush_idle(self):
+            # 英文末词默认要等下一个空格。模型持续收到静音时，只推进已显示
+            # 的位置，保留分词和编码上下文，下一次 put/end 就不会重发它。
+            if not self.last_change or runner.processed_samples - self.last_change < SAMPLE_RATE * PAUSE_CUT_MIN:
+                return
+            self.last_change = 0
+            text = self.tokenizer.decode(self.token_cache, **self.decode_kwargs)
+            tail = text[self.print_len:]
+            runner.waiting_for_word = False
+            if not tail.endswith("\ufffd"):
+                self.print_len = len(text)
+                self._publish(tail, "pause")
+                self.after_pause = True
+
+    return CaptionStreamer(runner.processor.tokenizer, skip_special_tokens=True)
+
+
+class NemotronStreamRunner:
+    """一个后台线程串行运行模型。断帧时只重开解码会话，不重启采集。"""
+
+    def __init__(self, ring, source_done: threading.Event, language="auto"):
+        if _nemotron_bundle is None:
+            raise RuntimeError("NemotronStreamRunner: _nemotron_bundle not loaded")
+        self.model, self.processor, self.device, self.dtype = _nemotron_bundle
+        self.language = language
+        self.ring = ring
+        self.source_done = source_done
+        self.processed_samples = 0
+        self.finished_samples = 0
+        self.waiting_for_word = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._token_queue: queue_mod.Queue[StreamUpdate | None] = queue_mod.Queue()
+        self.error = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True, name="nemotron-stream")
+        self._thread.start()
+
+    def stop(self) -> None:
+        """仅在正常收尾超时时强制打断。"""
+        self._stop.set()
+        self.ring.notify_waiters()
+
+    def is_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _run(self) -> None:
         try:
-            _nemotron_model = load_model(model_path)
-        except Exception as e:
-            _model_load_failed = True
-            _model_load_error_msg = f"Nemotron model load failed: {model_path} - {e}"
-            print(f"[model-load] {_model_load_error_msg}", file=sys.stderr, flush=True)
-            raise
-    return _nemotron_model
+            import torch
+            with torch.inference_mode():
+                while not self._stop.is_set():
+                    origin = self.processed_samples
+                    reason = self._session(origin)
+                    if reason in ("stop", "eof"):
+                        break
+                    if self.processed_samples <= origin:
+                        raise RuntimeError("识别会话未消费音频")
+                    self.waiting_for_word = False
+                    self.ring.trim(self.processed_samples)
+                    self._token_queue.put(StreamUpdate("", self.processed_samples, reason))
+        except Exception as exc:
+            self.error = exc
+            print(f"[asr] 推理失败: {exc}", file=sys.stderr, flush=True)
+        finally:
+            self._token_queue.put(None)
+
+    def _session(self, origin: int) -> str:
+        proc = self.processor
+        sr = proc.feature_extractor.sampling_rate
+        hop = proc.feature_extractor.hop_length
+        stride = proc.num_mel_frames_per_audio_chunk * hop
+        first_end = origin + proc.num_samples_first_audio_chunk
+        limit, reason = self.ring.wait_chunk(origin, first_end, self.source_done, self._stop)
+        if reason == "overflow":
+            self.processed_samples = limit
+            return reason
+        if limit <= origin:
+            return reason
+        first = proc(
+            self.ring.read(origin, first_end, limit=limit), sampling_rate=sr,
+            is_streaming=True, is_first_audio_chunk=True,
+            language=self.language, return_tensors="pt",
+        ).to(self.device, dtype=self.dtype)
+        streamer = _caption_streamer(self)
+
+        def chunks():
+            nonlocal limit, reason
+            self.processed_samples = limit
+            yield first.input_features[:, :proc.num_mel_frames_first_audio_chunk, :]
+            start = origin + proc.num_mel_frames_first_audio_chunk * hop - proc.feature_extractor.n_fft // 2
+            while not self._stop.is_set():
+                # 真正到达 EOF 或断帧时，先提交残块，再补足一个右上下文。
+                # 补零不写回 ring，也不计入下一句的时间轴。
+                end = start + proc.num_samples_per_audio_chunk
+                if reason and end - stride >= limit + stride:
+                    return
+                if not reason:
+                    streamer.flush_idle()
+                    self.finished_samples = self.processed_samples
+                    limit, reason = self.ring.wait_chunk(origin, end, self.source_done, self._stop)
+                    if reason in ("stop", "overflow"):
+                        return
+                wav = self.ring.read(start, end, limit=limit)
+                inputs = proc(
+                    wav, sampling_rate=sr, is_streaming=True, is_first_audio_chunk=False,
+                    language=self.language, return_tensors="pt",
+                ).to(self.device, dtype=self.dtype)
+                self.processed_samples = limit
+                yield inputs.input_features
+                # HF 持续积累编码帧和分词缓存。长会话只在已提交且整块无声处释放。
+                if (not reason and limit - origin >= 60 * sr and not streamer.last_change
+                        and not np.any(wav)):
+                    reason = "silence"
+                    return
+                start += stride
+                self.ring.trim(min(start, limit))
+
+        self.model.generate(input_features=chunks(), streamer=streamer, **{
+            k: v for k, v in first.items() if k != "input_features"
+        })
+        if reason == "overflow":
+            self.processed_samples = limit
+        self.finished_samples = self.processed_samples
+        if self._stop.is_set():
+            return "stop"
+        if not reason:
+            raise RuntimeError("模型在音频结束前意外退出")
+        return reason
 
 
-def _do_transcribe_nemotron(audio, language: str = "en",
-                            model_path: str = "") -> dict:
-    """Nemotron ASR 转录（非流式）。language='auto' 或空时自动检测。
-    audio: WAV 路径或 float32 16kHz ndarray(generate 收 mx.array,
-    ndarray 在这里转一层 — mx.array 包装零拷贝级开销)。"""
-    m = _get_nemotron_model(model_path)
-    if isinstance(audio, np.ndarray):
-        import mlx.core as mx
-        audio = mx.array(audio)
-    lang_param = None if language in ("auto", "") else language
-    r = m.generate(audio, language=lang_param)
-    text = r.text.strip() if r.text else ""
-    sentences = r.sentences if hasattr(r, 'sentences') else []
-    avg_lp = -0.3
-    avg_cr = 0.0
-    avg_nsp = 0.0
-    # Nemotron 不返回检测到的语言 — 从文本字符判断: 中文字符 > 30% 视为中文。
-    # 这是必须的: 否则 probe ASR 永远返回 "en",trigger 永远用英文阈值 (3s),
-    # 中文 3s 累积时 ASR 幻觉 `。` 会触发 mid-sentence 切割。
-    if language not in ("auto", ""):
-        detected_lang = language
-    else:
-        cjk_count = sum(1 for c in text if "一" <= c <= "鿿")
-        detected_lang = "zh" if cjk_count > max(3, len(text) * 0.3) else "en"
-    return {"text": text, "language": detected_lang, "avg_logprob": avg_lp,
-            "avg_compression": avg_cr, "no_speech_prob": avg_nsp,
-            "sentences": sentences}
+# --------------- 流式切句决策 ---------------
+#
+# Nemotron streaming 主循环的切句决策在 decide_stream_cut (纯函数, 可离线
+# 测试); main() 里的 _try_cut 在"收到 token"和"没等到 token"两处调它。
+# 设计参考学术共识: 标点 + 停顿 + 软上限 多信号联合判断, 单信号不可靠
+# (纯停顿会切碎思考停顿; 纯标点会漏切)。
+#
+# 语速自适应: 滑动窗口最近 5s emit 字符数 / 5 = chars/sec。
+#   < 5   慢语速 (老年人 / 演讲) — 硬上限放宽到 9s, 软 6s
+#   5-15  中等 (默认)              — 硬 7.5s, 软 4.6s
+#   > 15  快语速 (讨论 / 朗读)    — 硬 5s, 软 3s
+
+def _record_speed(window: "deque", now_mono: float, char_delta: int) -> None:
+    """记录一次 emit 的字符数到滑动窗口;过期样本丢弃。"""
+    window.append((now_mono, char_delta))
+    cutoff = now_mono - 5.0
+    while window and window[0][0] < cutoff:
+        window.popleft()
+
+
+def _current_speed(window: "deque", now_mono: float) -> float:
+    """滑动窗口 5s 的字符/秒速率。空窗口返 0。
+
+    修正: 至少用 1s 的 span 计算, 避免单 token 突刺 (span 0.05s → 速率放大 20 倍)
+    把中等语速误判为快语速 — 这会让 4.6s 软上限被异常收紧到 3s。
+    """
+    cutoff = now_mono - 5.0
+    # 顺手清理过期
+    while window and window[0][0] < cutoff:
+        window.popleft()
+    if not window:
+        return 0.0
+    span = max(now_mono - window[0][0], 1.0)  # 至少 1s 跨度, 防突刺
+    return sum(c for _, c in window) / span
+
+
+def _speed_thresholds(speed_chars_per_sec: float,
+                      default_soft: float, default_hard: float,
+                      default_soft_chars: int, default_hard_chars: int) -> tuple:
+    """根据语速返回 (soft_limit_sec, hard_limit_sec, soft_chars, hard_chars)。
+
+    经验区间 (基于你的设计稿):
+      慢 (< 5 char/s):  软 6.0s / 硬 9.0s,  软 60字 / 硬 120字
+      中 (5-15):        软 4.6s / 硬 7.5s,  软 45字 / 硬 90字
+      快 (> 15):        软 3.0s / 硬 5.0s,  软 30字 / 硬 60字
+    """
+    if speed_chars_per_sec < 5:
+        return 6.0, 9.0, 60, 120
+    if speed_chars_per_sec > 15:
+        return 3.0, 5.0, 30, 60
+    return default_soft, default_hard, default_soft_chars, default_hard_chars
+
+
+# ---- 流式切句决策阈值 (decide_stream_cut 用) ----
+PUNCT_PAUSE_MIN = 0.20             # 句末标点切要求 last_token 距今 ≥ 此值
+PAUSE_CUT_MIN = 0.95               # 无标点时等约 3 个 320ms 块，避免长单词中途断句
+MIN_CHARS_AT_PAUSE = 8             # 停顿切至少 8 字符 (避免噪声)
+# 时间上限到了但找不到子句边界 (只在最后一个空格能切) 时, 再等这么久。
+# 实测多数句子在上限后 0.3-1.3s 内自己收尾 ("...extremely important" +
+# "in interviews."), 立刻切会留下孤零零的半句。
+HARD_GRACE_SEC = 1.5
+# 时间/软上限切句时的英文子句边界: 切在连词**之前** (连词归后半句)
+_EN_CLAUSE_CONJ = ("but", "and", "or", "so", "because", "which", "when", "while",
+                   "although", "however,", "for example,", "for instance,")
+
+
+def _sentence_boundary_cut(s: str) -> int | None:
+    """s (已 rstrip) 里"句号之后又来了新句子的第一个 token"时返回切点。
+
+    只认 s[:-1] 里的最后一个强句末标点 — 结尾那个不算 (那由停顿信号决定)。
+    要求标点后紧跟空白 (英文 "Interviews. More" → 在 ". " 后切), 避开
+    "3.5" / "U.S."; 全角 "。！？" 后面中文不带空格, 直接放行。
+    """
+    for i in range(len(s) - 2, -1, -1):
+        if s[i] in STRONG_END_PUNCT:
+            if s[i] not in "。！？" and not s[i + 1].isspace():
+                continue
+            if s[i] == "." and _ends_with_abbrev(s[:i + 1]):
+                continue
+            return i + 1
+    return None
+
+
+# 字符数上限 (软 30-60 / 硬 60-120) 是按中文字数定的; 英文一个词 5-6 个字符,
+# 60 字符只有十来个词, 一句正常英文就被硬切 ("...my time more" / "effectively.")。
+# 非中文文本按这个倍数放宽字符上限, 真正的约束交给时间上限。
+NON_CJK_CHARS_SCALE = 2.5
+# 同理, 语速 (字符/秒) 折算回"中文字符"口径再分档
+NON_CJK_SPEED_SCALE = 3.0
+
+
+def _ends_with_abbrev(s: str) -> bool:
+    """s 以 "." 结尾且前面是称谓/缩写 ("Dr." "U.S.") → True, 不当句界。"""
+    if len(s) < 3 or not s.endswith("."):
+        return False
+    word = s[:-1].rstrip().rsplit(" ", 1)[-1].lower()
+    return word in ABBREV_BEFORE_DOT or (len(word) == 1 and word.isalpha())
+
+
+def _clause_cut(s: str, min_head: int) -> int | None:
+    """s 里最靠后的子句边界下标; 比 min_head 靠前的不算, 找不到返 None。
+
+    两类边界: 软标点之后 (逗号/分号归前半句), 英文并列连词之前 (连词归后半句,
+    "…details, but I've…" → 切在 "but" 前)。要求整词匹配 ("or" 不命中 "world")。
+    """
+    best = -1
+    for p in SOFT_PUNCT:
+        i = s.rfind(p)
+        while i >= 0 and p in ",;:" and i + 1 < len(s) and not s[i + 1].isspace():
+            i = s.rfind(p, 0, i)  # 跳过 1,000、12:30 和网址
+        best = max(best, i + 1)
+    for conj in _EN_CLAUSE_CONJ:
+        i = s.rfind(" " + conj)
+        if i >= 0:
+            j = i + 1 + len(conj)
+            if j >= len(s) or s[j] in " ,":
+                best = max(best, i + 1)
+    return best if best >= min_head else None
+
+
+def split_at_cut(raw: str, cut_end: int) -> tuple[str, str]:
+    """把累积 buffer raw 按 cut_end (相对 raw.strip() 的下标) 切成 (final 文本, 余下)。
+
+    余下部分必须从**未 strip 的 raw** 里取: TextStreamer 只在遇到下一个空格时才
+    放出一段文本 (避免输出不完整的词), 所以每段都以空格结尾 — buffer 尾部那个
+    空格是 leftover 最后一个词后面的词间空格。从 stripped 里取会把它丢掉, 下一段
+    接上来两个词就粘在一起 (" Self " + "awareness " → "Selfawareness")。
+    """
+    lead = len(raw) - len(raw.lstrip())
+    body = raw.strip()
+    return body[:cut_end].rstrip(), raw[lead + cut_end:]
+
+
+def decide_stream_cut(s: str, *, elapsed: float, gap: float,
+                      soft_sec: float, hard_sec: float,
+                      soft_chars: int, hard_chars: int,
+                      min_chars_pre: int) -> tuple[int, str] | None:
+    """纯函数: 给当前累积文本 s (已 rstrip) 和各路信号, 返回 (cut_end, reason)
+    或 None (不切)。s[:cut_end] emit 成 final, s[cut_end:] 留在 buffer。
+
+    调用方在"收到 token"和"没等到 token (Empty)"两处都调 — gap 是真实的
+    "距上个 token 秒数", 所以停顿/句末标点切在 Empty 分支才会命中。
+
+      1) hard_limit   — 超硬上限, 最后空格处切, 没空格就整段
+      2) punct_vad    — 句末标点 + 短停; 或句号后新句子的首 token 已到
+      3) pause        — 长停, 单信号
+      4) soft_landing — 软上限: 软标点/连词处切; 只有空格时等到临近硬上限
+    """
+    n = len(s)
+    if n == 0:
+        return None
+
+    # 1) HARD CUT: 优先子句边界; 没有就进宽限期等句子收尾, 宽限期满才在最后
+    #    空格硬切 (字符数超限不等待 — 那是内存/行宽的硬约束)
+    if elapsed >= hard_sec or n >= hard_chars:
+        clause = _clause_cut(s, max(min_chars_pre, n // 3))
+        if clause is not None:
+            return clause, "hard_limit"
+        if n >= hard_chars or elapsed >= hard_sec + HARD_GRACE_SEC:
+            cut = s.rfind(" ")
+            if cut < min_chars_pre:
+                cut = n
+            return cut, "hard_limit"
+
+    # 2) PUNCTUATION CUT
+    if s[-1] in STRONG_END_PUNCT and gap >= PUNCT_PAUSE_MIN \
+            and n - 1 >= min_chars_pre and not _ends_with_abbrev(s):
+        return n, "punct_vad"
+    boundary = _sentence_boundary_cut(s)
+    if boundary is not None and boundary >= min_chars_pre:
+        return boundary, "punct_vad"
+
+    # 3) PAUSE CUT
+    if gap >= PAUSE_CUT_MIN and n >= MIN_CHARS_AT_PAUSE:
+        return n, "pause"
+
+    # 4) SOFT-LANDING CUT: 软上限到了, 有子句边界就切 (逗号后 / 英文连词前 /
+    #    中文连词后); 没有边界不切, 交给 1) 的硬上限 + 宽限期
+    if elapsed >= soft_sec or n >= soft_chars:
+        cut = _clause_cut(s, min_chars_pre) or -1
+        if cut < 0:
+            for conn in SOFT_CONNECTORS:
+                i = s.rfind(conn)
+                if i >= 0:
+                    cut = max(cut, i + len(conn))
+        # cut == n 说明标点在结尾、后面还没来 token — 等下一个 token 再决定
+        if min_chars_pre <= cut < n:
+            return cut, "soft_landing"
+    return None
+
+
+# 模块级常量 — 流式切句的弱信号集合, main() 里直接复用。
+# 软标点: Nemotron streaming emit 时常用这些当软停顿 (而不是真句末)
+# 半角 + 全角都要: 中文 partial 里只有全角标点, 旧集合缺 "，；：" 时中文长句
+# 在软/硬上限处找不到子句边界, 只能整段切。
+SOFT_PUNCT = "、,;:，；："
+# 中文连接词: 模型 streaming 中"然后 / 就是 / 那个"之类频繁出现,
+# 是天然切句点 (buffer 在连词前停下, 在那里切读起来自然)
+SOFT_CONNECTORS = ("然后", "就是", "那个", "这个", "其实", "所以", "因为",
+                   "但是", "而且", "如果", "虽然", "不过", "可能",
+                   "啊", "嘛", "吧", "呢", "哦", "嗯", "哈")
 
 
 # --------------- 语言检测 ---------------
 
-CJK_OBSERVE_LOW = 0.3    # 进入观察区
-CJK_SWITCH_HIGH = 0.55   # 确认中文，触发切换
-
-def _detect_qwen_lang(text: str) -> str | None:
-    """检测是否应切换到 Qwen3。返回 'zh' / 'ja' / None。
-    中文：CJK 字符占比 > 0，无日韩字符
-    日文：含平假名或片假名
-    """
-    if not text:
-        return None
-    has_hira = any('ぁ' <= c <= 'ん' for c in text)
-    has_kata = any('ァ' <= c <= 'ヶ' for c in text)
-    has_hangul = any(('가' <= c <= '힣') or ('ㄱ' <= c <= 'ㅎ') for c in text)
-    if has_hangul:
-        return None  # 韩文不切
-    if has_hira or has_kata:
-        return 'ja'
-    cn_count = sum(1 for c in text if '一' <= c <= '鿿')
-    if cn_count / max(len(text), 1) > 0:
-        return 'zh'
-    return None
+CJK_OBSERVE_LOW = 0.3    # 进入观察区 (Nemotron 中文场景下保留用,不再触发切后端)
 
 def _cjk_ratio(text: str) -> float:
     """返回文本中 CJK 字符的占比（用于中文观察区阈值判断）"""
@@ -446,18 +750,6 @@ def _cjk_ratio(text: str) -> float:
     return cn_count / len(text)
 
 # --------------- 增量去重 ---------------
-
-def incremental_text(old: str, new: str) -> str:
-    """返回 new 相对于 old 的增量部分（word-level 最长公共前后缀匹配）"""
-    if not old:
-        return new
-    old_words = old.split()
-    new_words = new.split()
-    best = 0
-    for k in range(1, min(len(old_words), len(new_words)) + 1):
-        if old_words[-k:] == new_words[:k]:
-            best = k
-    return " ".join(new_words[best:])
 
 # --------------- 软最大值断句辅助 ---------------
 
@@ -503,15 +795,6 @@ def find_audio_split_sec(text: str, total_sec: float, segments: list | None = No
     return total_sec * (last_punct_pos + 1) / len(text)
 
 # --------------- 段文件消费 ---------------
-
-def cleanup_seg_dir():
-    os.makedirs(SEG_DIR, exist_ok=True)
-    for f in os.listdir(SEG_DIR):
-        if f.endswith(".pcm"):
-            try:
-                os.unlink(os.path.join(SEG_DIR, f))
-            except OSError:
-                pass
 
 def read_segments(next_seg: int) -> tuple[list[bytes], int]:
     """读取所有可用段文件，返回 (数据列表, 下一个序号)"""
@@ -566,6 +849,8 @@ class EventLogger:
 
     def __init__(self, path: str):
         self.path = path
+        # 两个文件的监听回调顺序不固定。同一句的草稿和定稿共享一个可排序的键。
+        self._next_key()
         if path:
             dirname = os.path.dirname(path)
             if dirname:
@@ -624,6 +909,7 @@ class EventLogger:
                   language="", avg_logprob=0, avg_compression=0, no_speech_prob=0):
         event = {
             "event_type": "final",
+            "source_key": self.source_key,
             "seg_start": seg_start,
             "seg_end": seg_end,
             "audio_start_sec": round(audio_start_sec, 3),
@@ -651,12 +937,24 @@ class EventLogger:
             "accepted": True,
         }
         self.write(event)
+        self._next_key()
+
+    def _next_key(self):
+        self.source_key = f"asr-{time.monotonic_ns()}"
+        self.has_partial = False
+
+    def discard_partial(self):
+        if self.has_partial:
+            self.write({"event_type": "discard", "source_key": self.source_key})
+            self._next_key()
 
     def log_partial(self, seg_start: int, seg_end: int,
                     audio_start_sec: float, audio_end_sec: float,
                     text: str):
+        self.has_partial = True
         self.write({
             "event_type": "partial",
+            "source_key": self.source_key,
             "seg_start": seg_start,
             "seg_end": seg_end,
             "audio_start_sec": round(audio_start_sec, 3),
@@ -725,8 +1023,8 @@ def main():
     parser.add_argument("--prompt-mode", choices=[PROMPT_MODE_FIXED, PROMPT_MODE_TAIL, PROMPT_MODE_NONE],
                         default=PROMPT_MODE_TAIL, help="prompt 策略（默认 tail）")
     parser.add_argument("--prompt-tail-chars", type=int, default=160, help="tail 模式截取确认文本字符数")
-    parser.add_argument("--initial-prompt", default=INITIAL_PROMPT, help="Qwen3 ASR initial_prompt 基底文本")
-    parser.add_argument("--language", default="en", help="源语言（默认 en；qwen3 可设为 auto 让模型自动识别）")
+    parser.add_argument("--initial-prompt", default=INITIAL_PROMPT, help="ASR initial_prompt 基底文本")
+    parser.add_argument("--language", default="auto", help="源语言（默认 auto，Nemotron 自识别）")
     parser.add_argument("--model", default=DEFAULT_MODEL,
                         help=f"ASR 模型 ID 或本地路径（默认 {DEFAULT_MODEL}，"
                              f"但优先级低于 --model-state）")
@@ -747,9 +1045,38 @@ def main():
                              "由 tools/whicc_file_audio.py 等外部进程投喂)")
     parser.add_argument("--mic-device", default=None,
                         help="麦克风设备索引或名字(传给 sounddevice);默认系统默认")
+    # --dual-model 已废弃,保留解析以兼容老启动脚本,但打印警告。
     parser.add_argument("--dual-model", action="store_true",
-                        help="预加载 Nemotron + Qwen3 双模型（中文秒切，耗内存）")
+                        help="已废弃,无作用。")
+    parser.add_argument("--lang-config", help="应用的语言和采集设置文件")
     args = parser.parse_args()
+    swap_requested = False
+
+    def request_swap(_signum, _frame):
+        # 信号可能打断任意一次加锁或写日志，只做标记。
+        nonlocal swap_requested
+        swap_requested = True
+
+    signal.signal(signal.SIGHUP, request_swap)
+
+    def read_preferences():
+        path = args.lang_config or "/tmp/whicc-out/lang_config.json"
+        try:
+            with open(path, encoding="utf-8") as f:
+                settings = json.load(f)
+            return settings if isinstance(settings, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    if args.lang_config:
+        settings = read_preferences()
+        mode = settings.get("audio_source")
+        if args.audio_source != "segdir" and mode in ("system", "mic"):
+            args.audio_source = mode
+        if isinstance(settings.get("source_lang"), str):
+            args.language = settings["source_lang"] or "auto"
+    if args.dual_model:
+        print("[warn] --dual-model 已废弃,忽略此参数。", file=sys.stderr, flush=True)
 
     # 解析模型路径：优先级 model_state.json > --model 参数 > 内置默认
     # 与 review #1/#3 修过的 lang_config 模式一致——只动自己关心的字段。
@@ -767,15 +1094,11 @@ def main():
         # 形同虚设。修：用上面算出的 models_dir（--models-dir > model_state > 兜底）。
         return os.path.join(models_dir, model_id.replace("/", "--"))
 
-    # 启动候选链(打包模式):主槽 → 中文槽 → 内置默认。主槽模型残缺
+    # 启动候选链(打包模式):主槽 → 内置默认。主槽模型残缺
     # (下载中断,只有 config/tokenizer 没权重)时自动用下一个**完整**的
     # 本地模型顶上 — 之前 os.path.isdir 就当"本地模型存在",加载必失败,
     # 后端退出,用户已下载完好的另一个模型从没被试过,"说什么都没字幕"。
-    model_candidates = [args.model]
-    if state:
-        for cid in (resolve_chinese_model_id(state, QWEN3_MODEL), DEFAULT_MODEL):
-            if cid and cid not in model_candidates:
-                model_candidates.append(cid)
+    model_candidates = [args.model, DEFAULT_MODEL]  # 仅 Nemotron 中文/英文都同一模型
 
     no_complete_local_model = False
     local_model = _local_model_path(args.model)
@@ -786,9 +1109,9 @@ def main():
         # CLI 直接传本地目录(离线评估场景),尊重用户,不做完整性把关
         resolved_model = args.model
         print(f"使用本地模型: {resolved_model}", flush=True)
-    elif state:
+    elif state or args.model_state:
         # 打包模式:主槽不可用 → 候选链找完整的顶上。不回退成 HF ID —
-        # 那会让 mlx 绕开 app 的下载管理直接联网拉 1GB+,启动卡死;
+        # 那会让 transformers 绕开 app 的下载管理直接联网拉 1GB+,启动卡死;
         # 模型下载统一归 model_downloader 管。
         if os.path.isdir(local_model):
             print(f"[model-state] 主模型残缺(未下载完),跳过: {local_model}",
@@ -820,12 +1143,11 @@ def main():
             args.max_chunk_sec = preset["max_chunk"]
         print(f"  预设: no_speech={args.no_speech_threshold}, chunk={args.min_chunk_sec}-{args.max_chunk_sec}s", flush=True)
 
-    # 检测后端类型
-    resolved_backend = _detect_backend(resolved_model)
-    print(f"  后端: {resolved_backend}", flush=True)
+    # 只 Nemotron 后端
+    print(f"  后端: Nemotron (单模型路线)", flush=True)
 
     # 音频源:
-    #  - system/mic: 进程内采集线程,主循环直接消费内存 queue(无磁盘往返)
+    #  - system/mic: 采集线程写 AudioRing，推理线程按样本读取
     #  - segdir:     外部进程写 SEG_DIR 段文件(tools/whicc_file_audio.py
     #                离线评估),主循环轮询 read_segments() — 文件协议只保留
     #                在这条评估入口
@@ -883,31 +1205,22 @@ def main():
     #   whicc.py 不应该 crash 整个进程。加载失败时沿候选链找下一个
     #   路径不同且完整的本地模型 — 之前 fallback 固定指回 nemotron
     #   默认路径,主模型本身就是 nemotron 时等于原地重试,必然二次
-    #   失败 → 后端退出,已下载完好的 Qwen3 从没被试过。
+    #   失败 → 后端退出。
     fallback_used = False
     try:
-        if resolved_backend == "qwen3":
-            print("正在加载 Qwen3 ASR 模型...", flush=True)
-            _get_qwen3_model(resolved_model)
-        else:  # nemotron (默认)
-            print("正在加载 Nemotron ASR 模型...", flush=True)
-            _get_nemotron_model(resolved_model)
+        print("正在加载 Nemotron ASR 模型...", flush=True)
+        _load_nemotron_hf(resolved_model, live=not use_segdir)
     except Exception as e1:
         fallback_used = True
         fallback_path = next(
             (p for p in (_local_model_path(cid) for cid in model_candidates)
              if p != resolved_model and _is_model_complete(p)), None)
         if fallback_path is not None:
-            fb_backend = _detect_backend(fallback_path)
-            print(f"[fallback] 主模型加载失败,切到本地 {fb_backend}: "
+            print(f"[fallback] 主模型加载失败,切到本地 Nemotron: "
                   f"{fallback_path}", flush=True)
             try:
-                if fb_backend == "qwen3":
-                    _get_qwen3_model(fallback_path)
-                else:
-                    _get_nemotron_model(fallback_path)
+                _load_nemotron_hf(fallback_path, live=not use_segdir)
                 resolved_model = fallback_path
-                resolved_backend = fb_backend
                 logger.log_status("model_fallback")
             except Exception as e2:
                 # 连 fallback 都失败 — 致命错误, 但仍然 log 给 macui,
@@ -939,38 +1252,7 @@ def main():
     if fallback_used:
         print(f"[model-load] fallback 成功,继续运行", flush=True)
 
-    # 如果用 nemotron，根据模式决定是否预加载 Qwen3
-    nemotron_model = resolved_model if resolved_backend == "nemotron" else ""
-    qwen3_fallback = None
-    zh_streak = 0           # 连续中文检测计数
-    ja_streak = 0           # 连续日文检测计数
-    en_streak = 0           # 连续非中日文计数（切回 Nemotron 需要更高阈值）
-    pending_switch = None   # "to_qwen3" / "to_nemotron" / None（异步加载中）
-    switch_ready = threading.Event()  # 异步加载完成信号
-    if resolved_backend == "nemotron":
-        # 中文切换目标:优先 macui 槽位(chinese_asr),未配置回退内置常量
-        # — 之前硬编码 QWEN3_MODEL,UI 的"中文语音识别"槽位选了也不生效。
-        qwen3_model_id = resolve_chinese_model_id(state, QWEN3_MODEL)
-        if qwen3_model_id != QWEN3_MODEL:
-            print(f"[model-state] chinese_asr={qwen3_model_id}", flush=True)
-        qwen3_local = os.path.join(models_dir, qwen3_model_id.replace("/", "--"))
-        qwen3_path = qwen3_local if os.path.isdir(qwen3_local) else qwen3_model_id
-        if args.dual_model:
-            print(f"预加载 Qwen3 中文备用（双模型模式）: {qwen3_path}", flush=True)
-            qwen3_fallback = _get_qwen3_model(qwen3_path)
-        else:
-            print(f"Qwen3 中文备用就绪（单模型模式，按需加载）: {qwen3_path}", flush=True)
-            qwen3_fallback = True  # 标记可用，但不预加载
-
-    # 模型 warmup：对空音频跑一次推理，吸收 Metal kernel 编译延迟
-    # (数组直传,不再经临时 WAV 落盘)
-    print("模型预热中...", flush=True)
-    _warmup_samples = np.zeros(int(SAMPLE_RATE * 0.5), dtype=np.float32)
-    try:
-        do_transcribe(_warmup_samples, language="en",
-                      model=resolved_model, backend=resolved_backend)
-    except Exception:
-        pass
+    language = _prompt_language(_nemotron_bundle[1], args.language)
 
     # 注:BackendLauncher.waitForASRReady 扫日志找"模型就绪"关键词,
     # 这行文案不要改。音频采集已在模型加载前启动(启动加速),这里
@@ -982,706 +1264,419 @@ def main():
 
     metrics = Metrics(args.stats)
 
-    # segdir 模式(离线评估)无进程内采集,清空段目录等外部投喂;
-    # live 模式的 audio_source.start() 已提前到模型加载之前。
-    if use_segdir:
-        cleanup_seg_dir()
+    # 离线投喂可能早于模型加载完成，不能在这里清空已经写好的音频。
     logger.log_status("listening")
 
-    # macui HUD ASR chip 点击切 audio source 时发 SIGHUP (pkill -1 -f
-    # whicc.py)。handler 重新读 lang_config.json 的 audio_source 键
-    # + swap audio_source (停旧 source + 启动新 source + 替换
-    # audio_source 引用)。SENTINEL 机制保证主循环 drain 完旧 source
-    # 的残余 chunks 后,下一轮自然改读新 source 的 queue。
-    #
-    # 共享可变状态用 _audio_swap_lock 保护 (SIGHUP handler 在主线程
-    # 之外被 Python signal 机制同步调用,但 launch_thread 的启动/停止
-    # 涉及多步操作,锁住避免重入)。
-    import threading as _threading
-    _audio_swap_lock = _threading.Lock()
+    # 切换时先启动新采集，旧 runner 读完尾音后再交接，避免并发调用同一模型。
+    pending_source = None
+    elapsed_audio = 0.0
+    current_sample = 0
 
-    def _swap_audio_source(new_mode: str) -> None:
-        """停掉旧 audio source,启动新 source,替换 audio_source 引用。
-        失败时 log error 但不崩溃 (whicc.py 继续跑 — 用户改错了能重试)。
-        """
-        nonlocal audio_source
-        with _audio_swap_lock:
-            if audio_source is None:
-                return  # segdir 模式没有进程内 source,不支持热切换
-            if new_mode not in ("system", "mic"):
-                logger.log_status(f"unknown audio mode: {new_mode}")
-                return
+    def prepare_swap():
+        mode = read_preferences().get("audio_source")
+        if mode not in ("system", "mic") or mode == audio_source.label:
+            return None
+        candidate = make_source(mode=mode, audiotee_path=args.audio_bin,
+                                mic_device=args.mic_device)
+        try:
+            candidate.start()
+        except Exception as exc:
             try:
-                old_source = audio_source
-                # 旧 source 停 = 它把 SENTINEL 放进自己的 queue,主循环
-                # drain 到 SENTINEL 就知道这段流结束,换读新 source 的 queue。
-                old_source.stop()
-                # macOS Core Audio process tap: 旧 audiotee 退出后,新
-                # audiotee 启动时 macOS 26 不会重新授权 process tap
-                # (TCC 静默返回 0 字节 → ~8s 后被 audio.py stall 检测
-                # 杀掉)。等 1s 让 Core Audio 回收 tap 注册再起新 source。
-                # SystemAudioSource (audiotee) 不需要 sleep;MicSource
-                # 走 sounddevice 不涉及 TCC,无需等待。
-                if old_source.label == "system":
-                    time.sleep(1.0)
-                # 创建新 source。mic-device 跟首次启动同 (无变更)。
-                new_source = make_source(
-                    mode=new_mode,
-                    audiotee_path=args.audio_bin,
-                    mic_device=args.mic_device,
-                )
-                new_source.start()
-                # 替换 audio_source 引用 — 主循环每轮重新读该变量,
-                # drain 完旧 queue(SENTINEL 收尾)后自然接上新 queue。
-                audio_source = new_source
-                logger.log_status(f"audio source → {new_mode}")
-            except Exception as e:
-                # 启动失败,继续用旧 source 跑 (降级)
-                logger.log_status(f"audio swap to {new_mode} failed: {e}")
-                # new_source.start() 失败时 audio_source 引用未替换,
-                # 主循环继续读旧 source 的 queue(降级,用户可重试)
-
-    def _sighup_audio_swap(_signum, _frame) -> None:
-        """SIGHUP handler — 读 lang_config.json + swap audio source。
-        同步执行 (Python signal handler 限制);swap 内部加锁防重入。
-        """
-        if audio_source is None:
-            return  # segdir 模式(离线评估)没有进程内 source,不支持热切换
+                candidate.stop()
+            except Exception as cleanup_error:
+                print(f"[audio] 清理失败: {cleanup_error}", file=sys.stderr)
+            logger.log_status(f"audio swap to {mode} failed: {exc}",
+                              audio_source=audio_source.label, status_color="red")
+            return None
         try:
-            with open("/tmp/whicc-out/lang_config.json", "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-            new_mode = cfg.get("audio_source", args.audio_source)
-            if new_mode != audio_source.label:
-                # label 跟 raw mode 同名 (system/mic) 见 audio.py make_source
-                # — 直接传 rawValue
-                _swap_audio_source(new_mode)
-        except (FileNotFoundError, json.JSONDecodeError, KeyError) as e:
-            logger.log_status(f"audio swap: bad config: {e}")
+            audio_source.stop()
+        except Exception as exc:
+            audio_source.shutdown()
+            print(f"[audio] 旧音频源停止失败: {exc}", file=sys.stderr)
+        return candidate
 
-    signal.signal(signal.SIGHUP, _sighup_audio_swap)
-
-    overlap_samples = int(SAMPLE_RATE * args.overlap_sec)
     next_seg = 0            # segdir 模式的段文件游标
-    samples_ingested = 0    # 已消费样本总数 → 虚拟段号 = // SAMPLE_RATE
 
-    # 探针 ASR 缓存(soft_max/标点断句共享;submit 音频一致时复用免重转)
-    sm_text = None          # 探针转录文本(strip 过)
-    sm_segments = None      # 探针 segments(时间戳,find_audio_split_sec 用)
-    sm_result = None        # 探针完整转录 dict,submit_chunk 复用
-    sm_audio = np.array([], dtype=np.float32)  # 探针时点的音频快照,submit 复用避免后续 collected 增长导致 ASR 多识别尾巴
-    sm_language = "en"      # 默认英文,probe ASR 后会被覆盖
+    # ---- 流式主循环状态 ----
+    # NemotronStreamRunner 后台线程持续跑 model.generate, 主线程靠拉 token 推进。
+    # 这里的状态都是"已经识别但还没切句"的累积文本 + 音频时间锚点。
+    runner: NemotronStreamRunner | None = None
+    token_buffer = ""              # 当前累积 partial 文本 (从 0 到最近的强句末标点)
+    last_partial_emit_len = 0      # 上次 emit partial 时 token_buffer 长度
+    seg_counter = 0                # 已 emit final 段号 (final events 用)
+    partial_counter = 0            # 已 emit partial 序号 (partial events 用, 用于排序)
+    last_partial_emit_at = 0.0     # 上次 emit partial 的 monotonic 时间
+    PARTIAL_EMIT_COOLDOWN_SEC = 0.12  # 显示节流，翻译请求仍由翻译端独立限频
 
-    # 自适应 chunk 状态
-    collected = []          # list[ndarray]
-    collected_count = 0     # total samples
-    has_speech = False
-    silence_streak = 0.0
-    speech_accumulated = 0.0  # 累积语音时长
-    chunk_first_seg = 0     # 当前 chunk 的起始段号
-    soft_max_remainder = np.array([], dtype=np.float32)  # 软最大值断句后的剩余音频
-    soft_max_last_asr = 0.0   # 上次软最大值 ASR 的 monotonic 时间（0 = 未执行）
+    # ---- 切句决策的阈值 (决策本身在 decide_stream_cut) ----
+    # 四条规则按优先级: 硬上限 / 句末标点+停顿 或 句界 / 长停 / 软上限处的
+    # 子句边界。停顿信号只有在"没等到 token"时才是真的 (见 _try_cut)。
+    #
+    # 语速自适应: 滑动窗口 5s 内 emit 的 char 数算速率, 动态调整上限 —
+    # 慢语速放宽 (5-9s), 快语速收紧 (3-5s), 中等 (4.6s)。英文的语速和字符数
+    # 在 _try_cut 里折算过 (NON_CJK_*), 这里的 DEFAULT_* 是中文口径。
+    buffer_start_at = 0.0              # 按已处理音频的秒数计时
+    last_token_at = 0.0                # 上次收到 token 时间 (停顿信号)
+    # 中等语速档的默认值 — 实际值由 _speed_thresholds() 按语速动态算
+    DEFAULT_SOFT_LIMIT_SEC = 4.6       # 软上限 (秒)
+    DEFAULT_HARD_LIMIT_SEC = 7.5       # 硬上限 (秒)
+    DEFAULT_SOFT_CHARS = 45            # 软上限 (字符) — 字幕单行可读上限
+    DEFAULT_HARD_CHARS = 90            # 硬上限 (字符) — 远超此值必须切
+    # PUNCT_PAUSE_MIN / PAUSE_CUT_MIN / MIN_CHARS_AT_PAUSE 是模块级常量
+    # (decide_stream_cut 要用), 这里不再重复定义。
+    # 语速滑动窗口: 最近 5 秒 emit 的字符数
+    SPEED_WINDOW_SEC = 5.0
+    speed_window: deque[tuple[float, int]] = deque()  # (monotonic_time, char_count)
+    # EOF drain 时仍在跑的 runner — 等 _token_queue 收 None 哨兵再退出
+    drain_grace_sec = 5.0          # stop 后等 runner 把尾巴推完
 
-    # Partial/Final 状态
-    confirmed_text = ""
-    tail_buffer = ""   # 只来自已确认 final 的 tail prompt 文本
-    prev_ended_with_punct = False  # 上一个 chunk 以句末标点结尾 → 下一个更快提交
-
-    # 崩溃恢复计数
-    restart_count = 0
-    MAX_RESTARTS = 5
-
-    # 静默卡死检测：None = 还没收到过任何数据,跳过卡死计时
-    # (用户场景里长时间静音是正常的,启动等几秒才开始说话)。
-    # 收到首段数据后变成 monotonic 时间戳,之后 30s 没新数据才退出。
-    last_data_time = None
-
-    # 保存尾部 overlap
-    tail_overlap = np.array([], dtype=np.float32)
-
-    def save_tail(samples: np.ndarray) -> np.ndarray:
-        """返回 samples 末尾 overlap_samples 长度的片段；overlap_samples<=0 时返回空数组"""
-        if overlap_samples <= 0:
-            return np.array([], dtype=np.float32)
-        return samples[-overlap_samples:] if len(samples) > overlap_samples else samples
-
-    def build_prompt() -> tuple[str, int, str]:
-        """返回 (prompt_text, tail_source_chars, prompt_hash)"""
-        base = args.initial_prompt
-        if args.prompt_mode == PROMPT_MODE_NONE:
-            p = ""
-        elif args.prompt_mode == PROMPT_MODE_TAIL:
-            tail = tail_buffer[-args.prompt_tail_chars:] if tail_buffer else ""
-            p = base + " " + tail if tail else base
-        else:  # fixed
-            p = base
-        h = hashlib.md5(p.encode()).hexdigest()[:8]
-        tail_src = min(len(tail_buffer), args.prompt_tail_chars) if args.prompt_mode == PROMPT_MODE_TAIL else 0
-        return p, tail_src, h
-
-    def submit_chunk(samples: np.ndarray, seg_start: int, seg_end: int,
-                     submit_reason: str, speech_sec: float, trailing_silence_sec: float,
-                     overlap_applied: bool = False,
-                     precomputed_result: dict | None = None):
-        nonlocal confirmed_text, tail_overlap, tail_buffer, resolved_model, resolved_backend, zh_streak, ja_streak, en_streak, pending_switch
-
-        chunk_sec = len(samples) / SAMPLE_RATE
-        audio_start_sec = seg_start * SEG_DURATION_SEC
-        audio_end_sec = (seg_end + 1) * SEG_DURATION_SEC
-        if overlap_applied:
-            audio_start_sec = max(0.0, audio_start_sec - args.overlap_sec)
-        buffered_sec = chunk_sec - (args.overlap_sec if overlap_applied else 0)
-
-        # 短 chunk 直接丢弃（用 buffered_sec 排除 overlap 虚增）
-        if buffered_sec < MIN_SPEECH_SEC:
-            metrics.record_reject()
-            logger.log_reject(seg_start, seg_end, audio_start_sec, audio_end_sec,
-                              chunk_sec, time.monotonic(), prompt_mode=args.prompt_mode,
-                              prompt_chars=0, reject_reason=REJECT_SHORT_CHUNK,
-                              submit_reason=submit_reason,
-                              buffered_sec=buffered_sec,
-                              speech_sec=speech_sec,
-                              trailing_silence_sec=trailing_silence_sec)
-            tail_overlap = save_tail(samples)
-            return
-
-        # 阶段 1: prompt 组装(音频数组直传模型,不再写 WAV)
+    # 启动 NemotronStreamRunner (live 模式才有 audio_source)
+    if audio_source is not None:
         try:
-            t_asm_start = time.monotonic()
-            prompt, tail_src, prompt_hash = build_prompt()
-            t_asm_end = time.monotonic()
-            asm_ms = (t_asm_end - t_asm_start) * 1000
-
-            # 阶段 2: ASR 推理。precomputed_result = 探针对同一段音频
-            # (punct_end 提交的就是探针时点的 sm_audio)已经算好的转录,
-            # 直接复用 — 免掉一次整段重转,推理次数近乎减半。
-            t_infer_start = time.monotonic()
-            if precomputed_result is not None:
-                result = precomputed_result
-            else:
-                result = do_transcribe(samples,
-                                       language=args.language,
-                                       model=resolved_model,
-                                       backend=resolved_backend)
-            t_infer_end = time.monotonic()
-            transcribe_ms = (t_infer_end - t_infer_start) * 1000
-
-            metrics.record(transcribe_ms, buffered_sec)
-
-            # 立刻写 partial 事件，翻译层可提前消费
-            # 但过滤掉单字幻觉（"The." "See." 等），不让它进翻译
-            if result["text"] and logger._f:
-                _ptxt = result["text"].strip().rstrip(".!?")
-                _is_single_halluc = (
-                    len(_ptxt) <= 4
-                    and _ptxt.lower() in {"the", "see", "you", "a", "oh", "so", "and", "but", "is"}
-                )
-                if not _is_single_halluc:
-                    logger.log_partial(seg_start, seg_end,
-                                       audio_start_sec, audio_end_sec,
-                                       result["text"])
-
-            if args.dump_raw and result["text"]:
-                print(f"[raw] {result['text']}", file=sys.stderr, flush=True)
-
-            # 阶段 3: 后处理（过滤 + 去重 + 输出）
-            t_post_start = time.monotonic()
-            reject_reason, text = filter_result(result)
-
-            if text is None:
-                metrics.record_reject()
-                if args.dump_filtered and reject_reason:
-                    print(f"[reject:{reject_reason}] {result['text'][:60]}", file=sys.stderr, flush=True)
-                logger.log_reject(seg_start, seg_end, audio_start_sec, audio_end_sec,
-                                  chunk_sec, t_asm_start, args.prompt_mode, len(prompt),
-                                  reject_reason or REJECT_SHORT_CHUNK,
-                                  submit_reason=submit_reason,
-                                  buffered_sec=buffered_sec,
-                                  speech_sec=speech_sec,
-                                  trailing_silence_sec=trailing_silence_sec,
-                                  prompt_hash=prompt_hash,
-                                  tail_source_chars=tail_src,
-                                  language=result["language"],
-                                  avg_logprob=result["avg_logprob"],
-                                  avg_compression=result["avg_compression"],
-                                  no_speech_prob=result["no_speech_prob"],
-                                  text=result["text"])
-                tail_overlap = save_tail(samples)
-                return
-
-            if args.dump_filtered:
-                print(f"[filtered] {text}", file=sys.stderr, flush=True)
-
-            delta = incremental_text(confirmed_text, text)
-            if delta:
-                if text_out:
-                    text_out.write(delta + "\n")
-                    text_out.flush()
-
-            # 更新 tail_buffer（只来自已确认 final）
-            confirmed_text = text
-            tail_buffer = text[-args.prompt_tail_chars:]
-            # 标点感知：下个 chunk 更快提交
-            prev_ended_with_punct = text.rstrip()[-1:] in "。！？.!?"
-
-            # 语言感知模型切换（观察区 + 连续计数 + 异步加载）
-            qwen_lang = _detect_qwen_lang(text)
-            ratio = _cjk_ratio(text)
-            zh_streak = zh_streak + 1 if qwen_lang == "zh" and ratio >= CJK_OBSERVE_LOW else 0
-            ja_streak = ja_streak + 1 if qwen_lang == "ja" else 0
-            en_streak = en_streak + 1 if qwen_lang is None else 0
-            cjk_streak = max(zh_streak, ja_streak)  # 中日文共用切换阈值
-
-            if pending_switch:
-                # 异步加载中，检查是否完成
-                if switch_ready.is_set():
-                    if pending_switch == "to_qwen3":
-                        if not args.dual_model:
-                            _unload_nemotron()
-                            import gc; gc.collect()
-                        resolved_model = qwen3_path
-                        resolved_backend = "qwen3"
-                        logger.log_status("已切换到 Qwen3 ASR", status_color="green")
-                    elif pending_switch == "to_nemotron":
-                        if not args.dual_model:
-                            _unload_qwen3()
-                            import gc; gc.collect()
-                        resolved_model = nemotron_model
-                        resolved_backend = "nemotron"
-                        logger.log_status("已切换回 Nemotron ASR", status_color="green")
-                    print(f"[lang-switch] 模型加载完成，已切换", file=sys.stderr, flush=True)
-                    pending_switch = None
-                    switch_ready.clear()
-                    zh_streak = 0
-                    ja_streak = 0
-                    en_streak = 0
-
-            elif resolved_backend != "qwen3" and ja_streak >= 2:
-                # 日文：连续 2 句检测到假名才切换
-                print(f"[lang-switch] 检测到日文 (连续{ja_streak}句)，切换到 Qwen3", file=sys.stderr, flush=True)
-                if not args.dual_model:
-                    _unload_nemotron()
-                    import gc; gc.collect()
-                    _get_qwen3_model(qwen3_path)
-                resolved_model = qwen3_path
-                resolved_backend = "qwen3"
-                logger.log_status("检测到日文，已切换到 Qwen3", status_color="green")
-                ja_streak = 0
-                en_streak = 0
-
-            elif resolved_backend != "qwen3" and zh_streak >= 2:
-                # 中文切换：连续 2 句 CJK >= 0.3 才触发
-                if ratio >= CJK_SWITCH_HIGH:
-                    # 高置信度，直接切换（双模型秒切 / 单模型同步加载）
-                    print(f"[lang-switch] 高置信中文 ({ratio:.0%})，切换到 Qwen3", file=sys.stderr, flush=True)
-                    # 先发橙色开始事件
-                    logger.log_status("检测到中文，正在加载 Qwen3...", status_color="orange")
-                    if not args.dual_model:
-                        _unload_nemotron()
-                        import gc; gc.collect()
-                        _get_qwen3_model(qwen3_path)
-                        # Warmup：避免第一次推理编译 Metal kernel 卡 30-60s
-                        try:
-                            _warmup_model(qwen3_path, "qwen3")
-                        except Exception as e:
-                            print(f"[lang-switch] warmup 失败: {e}", file=sys.stderr, flush=True)
-                    resolved_model = qwen3_path
-                    resolved_backend = "qwen3"
-                    logger.log_status("已切换到 Qwen3 ASR", status_color="green")
-                    zh_streak = 0
-                    en_streak = 0
-                elif not pending_switch:
-                    # 观察区，异步加载
-                    print(f"[lang-switch] 观察区中文 ({ratio:.0%})，异步加载 Qwen3", file=sys.stderr, flush=True)
-                    logger.log_status("检测到中文，正在加载 Qwen3...", status_color="orange")
-                    pending_switch = "to_qwen3"
-                    switch_ready.clear()
-                    t = threading.Thread(target=_async_load_model,
-                                         args=("qwen3", qwen3_path, switch_ready), daemon=True)
-                    t.start()
-
-            elif resolved_backend == "qwen3" and en_streak >= 3:
-                # 连续 3 句非中日文，切回 Nemotron
-                if args.dual_model:
-                    print(f"[lang-switch] 检测到英文，切换回 Nemotron", file=sys.stderr, flush=True)
-                    resolved_model = nemotron_model
-                    resolved_backend = "nemotron"
-                    logger.log_status("已切换回 Nemotron ASR", status_color="green")
-                else:
-                    print(f"[lang-switch] 检测到英文，异步加载 Nemotron", file=sys.stderr, flush=True)
-                    logger.log_status("检测到英文，正在加载 Nemotron...", status_color="orange")
-                    pending_switch = "to_nemotron"
-                    switch_ready.clear()
-                    t = threading.Thread(target=_async_load_model,
-                                         args=("nemotron", nemotron_model, switch_ready), daemon=True)
-                    t.start()
-
-            t_post_end = time.monotonic()
-            postproc_ms = (t_post_end - t_post_start) * 1000
-
-            logger.log_final(seg_start, seg_end, audio_start_sec, audio_end_sec,
-                             chunk_sec, t_asm_start, t_post_end, transcribe_ms,
-                             args.prompt_mode, len(prompt), text,
-                             submit_reason=submit_reason,
-                             buffered_sec=buffered_sec,
-                             speech_sec=speech_sec,
-                             trailing_silence_sec=trailing_silence_sec,
-                             prompt_hash=prompt_hash,
-                             tail_source_chars=tail_src,
-                             asm_ms=asm_ms,
-                             postproc_ms=postproc_ms,
-                             language=result["language"],
-                             avg_logprob=result["avg_logprob"],
-                             avg_compression=result["avg_compression"],
-                             no_speech_prob=result["no_speech_prob"])
-
+            runner = NemotronStreamRunner(
+                ring=audio_source.ring,
+                source_done=audio_source.source_done, language=language,
+            )
+            runner.start()
+            print("[asr] NemotronStreamRunner 启动", flush=True)
         except Exception as e:
-            print(f"[error] submit_chunk 异常，跳过当前 chunk: {e}", file=sys.stderr, flush=True)
-            logger.write({
-                "event_type": "error",
-                "seg_start": seg_start,
-                "seg_end": seg_end,
-                "audio_start_sec": round(audio_start_sec, 3),
-                "audio_end_sec": round(audio_end_sec, 3),
-                "chunk_sec": round(chunk_sec, 3),
-                "submit_reason": submit_reason,
-                "speech_sec": round(speech_sec, 3),
-                "trailing_silence_sec": round(trailing_silence_sec, 3),
-                "prompt_mode": args.prompt_mode,
-                "error": str(e),
-            })
+            print(f"[asr] runner 启动失败: {e}", file=sys.stderr, flush=True)
+            _exit_with_audio_cleanup(1)
 
-        # 保留 overlap（正常路径和异常路径都执行）
-        tail_overlap = save_tail(samples)
+    # ---- segdir 离线评估入口 ----
+    # 直接读段文件 → 拼成完整 float32 ndarray → _segdir_transcribe →
+    # emit final。segdir 模型跟 live 是同一个 bundle (_load_nemotron_hf 已加载)。
+    if use_segdir:
 
-    try:
-        while True:
-            # 音频源的崩溃恢复由 audio.py 的 SystemAudioSource 内部
-            # supervisor 线程处理（5s stall 自动重启 audiotee）。whicc.py
-            # 只消费数据:live 模式读 source.queue,segdir 模式轮询段文件。
-            # SIGINT/SIGTERM 时 audio_source.stop() 会优雅退出。
-            #
-            # 保留长 stall 总超时,防止 audio 源自己挂了重启又不成功时
-            # whicc.py 无限空转。12s = supervisor 5s stall 重启一次
-            # audiotee + 观察窗:救不回(macOS process tap 对 kill 后
-            # respawn 的 audiotee 常静默拒绝授权,只给零数据)就快速换
-            # 进程 — 新 whicc.py 进程 spawn 的 audiotee 能重新拿到授权
-            # (实测),比等 30s 少断流 18s。
-            now = time.monotonic()
-            # 收到首段数据后才开始计时;启动期静音不退出。
-            if last_data_time is not None and now - last_data_time > 12.0:
-                print(f"\n[error] 音频源 12s 无数据(audiotee 重启也没救回),"
-                      "退出换新进程重新授权 process tap。",
-                      file=sys.stderr, flush=True)
-                # exit 4 = 音频自愈重启(恢复性,不是故障)。BackendLauncher
-                # 按 code 给"正在自动恢复"文案而不是"异常退出"。
-                # SystemExit 会经 finally 完整清理(metrics/logger/audio)。
-                sys.exit(4)
-
-            # 读取新音频:
-            #  - live(system/mic): 阻塞至多 POLL_INTERVAL 等内存 queue 的
-            #    chunks,到达即处理(采集回调粒度 ~0.1s,无磁盘往返)
-            #  - segdir: 0.15s 轮询 SEG_DIR 段文件(离线评估协议)
-            if use_segdir:
-                time.sleep(POLL_INTERVAL)
+        def _segdir_loop() -> None:
+            nonlocal next_seg, seg_counter
+            samples_ingested = 0
+            while True:
                 raw_segs, next_seg = read_segments(next_seg)
-                new_arrays = []
+                if not raw_segs:
+                    # 模拟器每秒才写一段。兼容无结束标记的投喂工具。
+                    deadline = time.monotonic() + (2 if next_seg else 5)
+                    while not raw_segs and time.monotonic() < deadline:
+                        time.sleep(POLL_INTERVAL)
+                        raw_segs, next_seg = read_segments(next_seg)
+                    if not raw_segs:
+                        return
+                bufs = []
                 for data in raw_segs:
                     try:
-                        new_arrays.append(
-                            np.frombuffer(data, dtype=np.float32).copy())
+                        bufs.append(np.frombuffer(data, dtype=np.float32).copy())
                     except (ValueError, BufferError) as e:
-                        print(f"[warn] 损坏段文件已跳过: {e}",
-                              file=sys.stderr, flush=True)
-            else:
-                new_arrays = drain_audio_queue(audio_source.queue,
-                                               POLL_INTERVAL)
-
-            if not new_arrays:
-                continue
-            last_data_time = time.monotonic()  # 收到新数据，重置卡死计时器
-
-            # 逐 chunk 处理，精确维护 chunk 边界
-            # 软最大值剩余音频：作为当前 chunk 的起始部分（不设 overlap，它是直接延续）
-            if len(soft_max_remainder) > 0:
-                collected.insert(0, soft_max_remainder)
-                collected_count += len(soft_max_remainder)
-                soft_max_remainder = np.array([], dtype=np.float32)
-
-            batch_started = False
-            for samples in new_arrays:
-                # 虚拟段号 = 已消费整秒数(1 段 ≡ 1 秒),与旧文件段号语义一致
-                # — translate_stream._source_key 和日志对齐依赖 seg_start/
-                # seg_end。segdir 模式每段恰 1s,虚拟号等于文件段号。
-                # 新 chunk 起始段号（仅在 collected 为空时更新，remainder 不影响）
-                if not collected and not batch_started:
-                    chunk_first_seg = samples_ingested // SAMPLE_RATE
-                batch_started = True
+                        print(f"[warn] 损坏段文件已跳过: {e}", file=sys.stderr, flush=True)
+                if not bufs:
+                    continue
+                samples = np.concatenate(bufs) if len(bufs) > 1 else bufs[0]
+                audio_start = samples_ingested / SAMPLE_RATE
                 samples_ingested += len(samples)
-
-                collected.append(samples)
-                collected_count += len(samples)
-
-                # 能量检测（最新 20ms 窗口）
-                window = samples[-int(SAMPLE_RATE * 0.02):]
-                rms = np.sqrt(np.mean(window ** 2)) if len(window) > 0 else 0
-
-                if rms > args.silence_threshold:
-                    has_speech = True
-                    silence_streak = 0
-                    speech_accumulated += len(samples) / SAMPLE_RATE
-                else:
-                    silence_streak += len(samples) / SAMPLE_RATE
-
-            chunk_sec = collected_count / SAMPLE_RATE
-            seg_end = samples_ingested // SAMPLE_RATE  # 当前虚拟段号(累计秒)
-
-            # ---- 探针 ASR: 累积够 MIN_CHUNK_SEC (2s) 就跑,持续刷新 sm_text ----
-            # 触发器 (punct_end) 看 sm_text 是否包含完整句末标点 — 当前 ASR 看到的
-            # 真实文本,而不是"上一段 final 的标点"。这样能避免切半句话。
-            # 软最大值切割在下面单独判断,共用 sm_text 缓存不重复跑推理。
-            if chunk_sec >= MIN_CHUNK_SEC and has_speech:
-                need_asr = sm_text is None or (time.monotonic() - soft_max_last_asr) >= SOFT_MAX_ASR_COOLDOWN
-                if need_asr:
-                    all_sm = np.concatenate(collected)
-                    sm_audio = all_sm.copy()
-                    try:
-                        # 数组直传 — 探针每 0.6s 跑一次,之前每次都
-                        # save_wav 落盘再让模型读回,现在零磁盘往返。
-                        result_sm = do_transcribe(all_sm,
-                                                  language=args.language,
-                                                  model=resolved_model,
-                                                  backend=resolved_backend)
-                        sm_text = result_sm.get("text", "").strip()
-                        sm_segments = result_sm.get("segments")
-                        sm_result = result_sm  # 完整 dict,submit 音频一致时复用
-                        # ASR 返回的 language (e.g. "zh" / "en") 用于分语言阈值
-                        sm_language = result_sm.get("language", "en") or "en"
-                        # Nemotron 返回 "zh" / "en" / "zh-CN" 等,Qwen3 返回 ["zh"] 列表
-                        if isinstance(sm_language, list):
-                            sm_language = sm_language[0] if sm_language else "en"
-                        # 规范化: "zh-CN" / "zh-Hans" → "zh"
-                        sm_language = sm_language.split("-")[0].lower()
-                        soft_max_last_asr = time.monotonic()
-                        if not sm_text:
-                            sm_text = None
-                            sm_result = None
-                            sm_audio = np.array([], dtype=np.float32)
-                    except Exception as e:
-                        print(f"[probe-asr] ASR 异常: {e}", file=sys.stderr, flush=True)
-                        sm_text = None
-                        sm_result = None
-                        sm_audio = np.array([], dtype=np.float32)
-
-            # ---- 标点感知断句: ASR 看到完整句立刻在标点位置切 ----
-            # 与 soft_max 区别: 不要求 chunk_sec >= SOFT_MAX_SEC。
-            # 只要 ASR 当前看到的文本 (sm_text) 以强句末标点结尾 + 累积够
-            # 阈值,就在标点的音频位置切,而不是切到 chunk 末尾 — 否则 submit_chunk
-            # 重跑 ASR 会被 overlap 多听的音频污染,产生 "Human centered... right?
-            # People are" 这种 mid-sentence 尾巴。用 find_audio_split_sec 的
-            # segments 时间戳精确定位标点 → submit 前半,剩余音频 (标点后) 作为新
-            # chunk 起始 (跟 soft_max 一样)。
-            #
-            # 分语言阈值 (PUNCT_END_MIN_CHUNK_SEC_EN=3 / _ZH=5),中文需要更多上下文。
-            # 字符数校验 (MIN_CHARS_BEFORE_PUNCT_*): 中文 12 字以上,英文 8 字以上。
-            _cur_lang = sm_language
-            _min_chunk_for_punct = PUNCT_END_MIN_CHUNK_SEC_ZH if _cur_lang.startswith("zh") else PUNCT_END_MIN_CHUNK_SEC_EN
-            _min_chars_before_punct = MIN_CHARS_BEFORE_PUNCT_ZH if _cur_lang.startswith("zh") else MIN_CHARS_BEFORE_PUNCT_EN
-            _stripped_sm = sm_text.rstrip() if sm_text else ""
-            _chars_before_punct = len(_stripped_sm) - 1 if _stripped_sm else 0
-            if (chunk_sec >= _min_chunk_for_punct and has_speech and sm_text
-                    and _stripped_sm[-1:] in STRONG_END_PUNCT
-                    and _chars_before_punct >= _min_chars_before_punct):
-                split_sec = find_audio_split_sec(
-                    sm_text, chunk_sec, sm_segments,
-                    min_char_pos=0)  # 任意位置都允许,标点已经是强句末
-                # 校验: 切点不能太短 (< 0.5s, 字幕太碎) 也不能太靠近结尾
-                # (>= chunk_sec - 0.3s, 剩余音频几乎为空,失去切的意义)
-                if split_sec > 0 and 0.5 <= split_sec <= chunk_sec - 0.3:
-                    all_sm = np.concatenate(collected)
-                    split_pos = int(split_sec * SAMPLE_RATE)
-                    first_part = all_sm[:split_pos]
-                    remainder_audio = all_sm[split_pos:]
-                    print(f"[punct-split] 标点位置切 @{split_sec:.1f}s/{chunk_sec:.1f}s: "
-                          f"{sm_text[:50]}... | 剩余 {len(remainder_audio)/SAMPLE_RATE:.1f}s",
-                          file=sys.stderr, flush=True)
-                    submit_chunk(first_part, chunk_first_seg, seg_end,
-                                 submit_reason="punct_split",
-                                 speech_sec=speech_accumulated,
-                                 trailing_silence_sec=silence_streak,
-                                 overlap_applied=False)  # 不加 overlap: 已经精确切到标点位置
-                    soft_max_remainder = remainder_audio
-                    collected = []
-                    collected_count = 0
-                    has_speech = False
-                    silence_streak = 0
-                    speech_accumulated = 0
-                    soft_max_last_asr = 0.0
-                    sm_text = None
-                    sm_result = None
-                    sm_audio = np.array([], dtype=np.float32)
-                    should_submit = False
-                    should_discard = False
+                audio_end = samples_ingested / SAMPLE_RATE
+                chunk_sec = len(samples) / SAMPLE_RATE
+                # 一次性 ASR
+                try:
+                    res = _segdir_transcribe(samples, language=language,
+                                              model_path=resolved_model)
+                except Exception as e:
+                    print(f"[segdir] ASR 失败: {e}", file=sys.stderr, flush=True)
                     continue
-                # 否则 split 不理想,fall through 到下面的 soft_max / punct_end 兜底
-
-            # ---- 软最大值断句: 累积够 SOFT_MAX_SEC (4.6s) 才在标点处切 ----
-            # 共用上面探针的 sm_text/sm_segments 缓存,不重复跑推理。
-            # 找到合适的标点 → 在标点位置切 (前半提交 final, 后半作为新 chunk 继续)。
-            if chunk_sec >= SOFT_MAX_SEC and has_speech and sm_text:
-                split_sec = find_audio_split_sec(
-                    sm_text, chunk_sec, sm_segments,
-                    min_char_pos=SOFT_MAX_MIN_CHARS)
-                split_label = "整句"
-                if split_sec == 0 and len(sm_text) >= SOFT_MAX_MIN_CHARS:
-                    split_sec = find_audio_split_sec(
-                        sm_text, chunk_sec, sm_segments,
-                        punct_set=SENTENCE_END_PUNCT | MID_PUNCT,
-                        min_char_pos=SOFT_MAX_MIN_CHARS)
-                    split_label = "中间标点"
-                min_split = 1.5 if split_label == "中间标点" else 0.5
-                max_remainder = 0.5 if split_label == "中间标点" else 0.3
-                if split_sec == 0 or split_sec <= min_split or split_sec > chunk_sec - max_remainder:
-                    if split_sec > 0:
-                        print(f"[soft-max] 标点位置不佳 ({split_sec:.1f}s/{chunk_sec:.1f}s)，继续积累",
+                text = (res.get("text") or "").strip()
+                if not text:
+                    continue
+                # 用 postprocess / filter (跟旧 submit_chunk 等价,segdir 路径)
+                reject_reason, final = filter_result(res)
+                if final is None:
+                    if args.dump_filtered:
+                        print(f"[segdir][reject:{reject_reason}] {text[:80]}",
                               file=sys.stderr, flush=True)
-                else:
-                    all_sm = np.concatenate(collected)
-                    split_pos = int(split_sec * SAMPLE_RATE)
-                    first_part = all_sm[:split_pos]
-                    remainder_audio = all_sm[split_pos:]
-                    is_full = split_label == "整句"
-                    reason = "soft_max" if is_full else "soft_max_split"
-                    print(f"[soft-max] {split_label}断句 @{split_sec:.1f}s: "
-                          f"{sm_text[:50]} | 剩余 {len(remainder_audio)/SAMPLE_RATE:.1f}s",
-                          file=sys.stderr, flush=True)
-                    submit_chunk(first_part, chunk_first_seg, seg_end,
-                                 submit_reason=reason,
-                                 speech_sec=speech_accumulated,
-                                 trailing_silence_sec=silence_streak,
-                                 overlap_applied=is_full and len(tail_overlap) > 0)
-                    soft_max_remainder = remainder_audio if not is_full else np.array([], dtype=np.float32)
-                    collected = []
-                    collected_count = 0
-                    has_speech = False
-                    silence_streak = 0
-                    speech_accumulated = 0
-                    soft_max_last_asr = 0.0
-                    sm_text = None
-                    sm_result = None
-                    sm_audio = np.array([], dtype=np.float32)
-                    should_submit = False
-                    should_discard = False
                     continue
+                seg_counter += 1
+                logger.log_final(seg_counter - 1, seg_counter - 1,
+                                 audio_start, audio_end,
+                                 chunk_sec,
+                                 time.monotonic(), time.monotonic(),
+                                 0,
+                                 "none", 0, final,
+                                 submit_reason="segdir",
+                                 buffered_sec=chunk_sec,
+                                 speech_sec=chunk_sec,
+                                 trailing_silence_sec=0,
+                                 prompt_hash="segdir",
+                                 tail_source_chars=0,
+                                 asm_ms=0,
+                                 postproc_ms=0,
+                                 language=res.get("language", "en"),
+                                 avg_logprob=-0.3,
+                                 avg_compression=0.0,
+                                 no_speech_prob=0.0)
+                if text_out:
+                    text_out.write(final + "\n")
+                    text_out.flush()
 
-            # ---- Normal 提交判断 ----
-            should_submit = False
-            should_discard = False
-            submit_reason = ""
+        try:
+            _segdir_loop()
+        except KeyboardInterrupt:
+            print("\n退出。", flush=True)
+        finally:
+            metrics.report()
+            logger.close()
+            if text_out:
+                text_out.close()
+        return
 
-            # 标点感知断句：上一句以句末标点结尾时，更快提交
-            effective_silence = PUNCT_SUBMIT_SEC if prev_ended_with_punct else args.silence_submit_sec
+    # 切句、语速和时间戳使用同一个音频时钟。
+    def _cur_audio_sec() -> float:
+        return elapsed_audio + current_sample / SAMPLE_RATE
 
-            # 新触发器: 当前 ASR 看到的文本 (sm_text) 以强句末标点结尾 + 累积够阈值 → 切。
-            # 关键: 用 sm_text 而不是"上一段 final 的标点",避免 ASR streaming 提前标点切碎。
-            # - 分语言阈值: 英文 3.0s,中文 5.0s (中文 ASR 容易幻觉句末标点,需要更多上下文)
-            # - 中文额外字符数校验: 标点前 >= 12 字才算完整句 (避免 "美联。" 3 字截断)
-            # - STRONG_END_PUNCT: 排除 ,;: 等中间标点,只在强句末标点切
-            # - overlap_applied=False: 不要在 submit 时叠加 tail_overlap。
-            #   tail_overlap 是上一段 final 末尾的 0.3s,提交时叠上去会让 ASR
-            #   多听一段音频 → 可能把 sm_text 之后的 "I have to" / "People are"
-            #   等续接内容拉进来,产生 mid-sentence 结尾。
-            #   probe ASR 用的是当前 chunk 音频,submit 不加 overlap 就跟 probe 看到的音频范围一致。
-            punct_end_submit = False
-            # 根据语言选阈值
-            _cur_lang = sm_language
-            _min_chunk_for_punct = PUNCT_END_MIN_CHUNK_SEC_ZH if _cur_lang.startswith("zh") else PUNCT_END_MIN_CHUNK_SEC_EN
-            _min_chars_before_punct = MIN_CHARS_BEFORE_PUNCT_ZH if _cur_lang.startswith("zh") else MIN_CHARS_BEFORE_PUNCT_EN
-            if (has_speech and chunk_sec >= _min_chunk_for_punct and sm_text
-                    and sm_text.rstrip()[-1:] in STRONG_END_PUNCT):
-                # 字符数校验: 标点前的字符数 (去掉尾部空白后)。中文常见 "。" 前有
-                # 短句 (5-8 字),如果是 3 字就强烈疑似 ASR 幻觉 (e.g. "美联。")。
-                _stripped = sm_text.rstrip()
-                _chars_before_punct = len(_stripped) - 1  # 去掉末尾的标点
-                if _chars_before_punct >= _min_chars_before_punct:
-                    should_submit = True
-                    submit_reason = "punct_end"
-                    punct_end_submit = True
-            elif has_speech and silence_streak >= effective_silence:
-                should_submit = True
-                submit_reason = "silence"
-            elif chunk_sec >= args.max_chunk_sec:
-                if has_speech:
-                    should_submit = True
-                    submit_reason = "max_chunk"
-                else:
-                    should_discard = True
+    def _emit_partial(text: str) -> None:
+        nonlocal partial_counter
+        cur_sec = _cur_audio_sec()
+        partial_counter += 1
+        try:
+            logger.log_partial(partial_counter - 1, partial_counter - 1,
+                               cur_sec, cur_sec, text)
+        except Exception as e:
+            print(f"[emit] partial log 失败: {e}", file=sys.stderr, flush=True)
 
-            if should_submit:
-                # punct_end 路径: 用探针时点的 sm_audio (跟 probe ASR 完全相同的音频),
-                # 而不是当前 collected (collected 累积到 submit 时多了 0.3s,
-                # ASR 会多识别出 "...right? People are" 这种 mid-sentence 尾巴)
-                # 提交音频与探针一致时把探针转录一并传下去,submit_chunk 免重转。
-                if punct_end_submit and len(sm_audio) > 0:
-                    all_samples = sm_audio
-                    overlap_applied = False
-                    reuse_result = sm_result
-                else:
-                    all_samples = np.concatenate(collected) if collected else np.array([], dtype=np.float32)
-                    reuse_result = None
-                    if punct_end_submit:
-                        overlap_applied = False
-                    else:
-                        overlap_applied = len(tail_overlap) > 0 and len(all_samples) > 0
-                        if overlap_applied:
-                            all_samples = np.concatenate([tail_overlap, all_samples])
-                        elif sm_result is not None and len(sm_audio) == len(all_samples):
-                            # silence/max_chunk 提交的音频与探针时点完全一致
-                            # (collected 只尾部 append,等长 ⇒ 同一段) → 复用
-                            reuse_result = sm_result
-                cur_speech = speech_accumulated
-                cur_trailing = silence_streak
-                collected = []
-                collected_count = 0
-                has_speech = False
-                silence_streak = 0
-                speech_accumulated = 0
-                sm_text = None
-                sm_result = None
-                sm_audio = np.array([], dtype=np.float32)
-                submit_chunk(all_samples, chunk_first_seg, seg_end,
+    def _emit_final(text: str, audio_end_sec: float, submit_reason: str = "stream_punct_end") -> None:
+        """Emit final 字幕事件 + 写 text_out。
+
+        流式模型没有"chunk 边界"概念 — STRONG_END_PUNCT 出现即提交。
+        audio_end_sec 用已处理的样本换算。
+        与 chunk 模式字段对齐 (字段值是基于 token 数和 Nemotron ~12 字/秒
+        streaming 速率的粗估,仅用于日志观察;字幕用 audio_end_sec 排版):
+        - chunk_sec / buffered_sec: 用 token_buffer 长度 / 12 (≈ 12 char/s)
+        - speech_sec 估 85%, trailing_silence_sec 估 15% (Nemotron 在句末
+          标点切后通常很快就能识别尾巴; 数值不重要,只是占位日志字段)
+        - prompt_*: streaming 路径无 prompt — 填 "stream" / 0
+        - submit_reason 区分四种切句来源 (hard_limit / punct_vad / pause /
+          soft_landing), 默认 stream_punct_end 兼容老调用方 (Ctrl-C 收尾)
+        """
+        nonlocal seg_counter
+        if not text.strip():
+            return
+        cleaned = postprocess(text)
+        # 单字幻觉过滤 (跟旧 filter_result 一致)
+        stripped = cleaned.strip().rstrip(".!?")
+        if len(stripped) <= 4 and stripped.lower() in {
+            "the", "see", "you", "a", "oh", "so", "and", "but", "is"
+        } or is_hallucination(cleaned):
+            logger.discard_partial()
+            return
+        seg_counter += 1
+        now = time.monotonic()
+        chunk_sec = max(0.5, len(text) / 12.0)
+        try:
+            logger.log_final(seg_counter - 1, seg_counter - 1,
+                             max(0.0, audio_end_sec - chunk_sec), audio_end_sec,
+                             chunk_sec,
+                             now, now,
+                             0,
+                             "none", 0, cleaned,
                              submit_reason=submit_reason,
-                             speech_sec=cur_speech,
-                             trailing_silence_sec=cur_trailing,
-                             overlap_applied=overlap_applied,
-                             precomputed_result=reuse_result)
+                             buffered_sec=chunk_sec,
+                             speech_sec=chunk_sec * 0.85,
+                             trailing_silence_sec=chunk_sec * 0.15,
+                             prompt_hash="stream",
+                             tail_source_chars=0,
+                             asm_ms=0,
+                             postproc_ms=0,
+                             language=language,
+                             avg_logprob=-0.3,
+                             avg_compression=0.0,
+                             no_speech_prob=0.0)
+        except Exception as e:
+            print(f"[emit] final log 失败: {e}", file=sys.stderr, flush=True)
+        # 流式切句已消费对应音频，连续说两遍也要保留两条定稿。
+        if text_out:
+            text_out.write(cleaned + "\n")
+            text_out.flush()
 
-            elif should_discard:
-                # 纯静音，丢弃但保留尾部 overlap
-                if collected:
-                    last = collected[-1]
-                    tail_overlap = save_tail(last)
-                collected = []
-                collected_count = 0
-                has_speech = False
-                silence_streak = 0
-                speech_accumulated = 0
+    def _do_cut(cut_end: int, reason: str, now_mono: float) -> None:
+        """按 decide_stream_cut 的结果切: s[:cut_end] emit final, 余下留在 buffer。
 
+        - leftover 不 lstrip — 切点落在标点之后时余下部分以空格开头, 那是
+          词间空格, 去掉会把两个词粘在一起 ("we're" + "focusing")。
+        - buffer_start_at 每次切都重置 — 剩余部分重新计时, 否则 elapsed 一直
+          超软上限, 之后每攒够 min_chars_pre 就再切一刀, 一句话被剁碎。
+        """
+        nonlocal token_buffer, last_partial_emit_len, last_partial_emit_at
+        nonlocal buffer_start_at, last_token_at
+        head, token_buffer = split_at_cut(token_buffer, cut_end)
+        last_partial_emit_len = 0
+        last_partial_emit_at = 0.0
+        buffer_start_at = now_mono
+        # 剩余文本重新起算停顿 — 否则下一轮 Empty 用旧的 last_token_at 算出
+        # 一个很大的 gap, 把刚留下的半句当"停顿"立刻切掉
+        last_token_at = buffer_start_at
+        if not head:
+            return
+        _emit_final(head, _cur_audio_sec(), submit_reason=reason)
+        # 记速度 — 这次 emit 的字符数
+        _record_speed(speed_window, now_mono, len(head))
+
+    def _try_cut(now_mono: float) -> bool:
+        """跑一次切句决策。切了返 True (调用方 continue), 没切返 False。
+
+        两个调用点: 收到 token 后 (gap≈0, 命中 hard/句界/软上限) 和
+        queue.Empty 时 (gap 是真实停顿时长, 命中 punct_vad/pause)。
+        """
+        stripped = token_buffer.strip()
+        if not stripped:
+            return False
+        cur_lang = "zh" if _cjk_ratio(stripped) > 0.3 else "en"
+        min_chars_pre = MIN_CHARS_BEFORE_PUNCT_ZH if cur_lang == "zh" \
+            else MIN_CHARS_BEFORE_PUNCT_EN
+        speed = _current_speed(speed_window, now_mono)
+        # 语速分档 (>15 字符/秒 = 快) 和字符数上限都是按中文定的 — 英文正常
+        # 语速 (150 wpm) 就是 ~15.7 字符/秒, 一个词 5-6 个字符。不折算的话
+        # 正常英文全被判成"快语速", 上限收紧到 3s/5s/60 字符。
+        if cur_lang == "en":
+            speed = speed / NON_CJK_SPEED_SCALE
+        soft_sec, hard_sec, soft_chars, hard_chars = _speed_thresholds(
+            speed, DEFAULT_SOFT_LIMIT_SEC, DEFAULT_HARD_LIMIT_SEC,
+            DEFAULT_SOFT_CHARS, DEFAULT_HARD_CHARS,
+        )
+        if cur_lang == "en":
+            soft_chars = int(soft_chars * NON_CJK_CHARS_SCALE)
+            hard_chars = int(hard_chars * NON_CJK_CHARS_SCALE)
+        decision = decide_stream_cut(
+            stripped,
+            elapsed=now_mono - buffer_start_at,
+            gap=now_mono - last_token_at,
+            soft_sec=soft_sec, hard_sec=hard_sec,
+            soft_chars=soft_chars, hard_chars=hard_chars,
+            min_chars_pre=min_chars_pre,
+        )
+        if decision is None:
+            return False
+        _do_cut(*decision, now_mono=now_mono)
+        return True
+
+    def _cut_and_refresh_partial(wall_time: float, *, waiting: bool = False) -> bool:
+        """切句决策; 切了的话把 buffer 里余下的部分当作新一句的第一帧发出去。
+
+        切句判断必须先于 partial: 切完 buffer 只剩下一句的开头, 这时发的
+        partial 才不会带上"已经提交给上一句的词"。否则翻译端看到的草稿
+        ("...improve. Self") 比 final ("...improve.") 长, 屏幕上的译文和
+        原文对不上。
+        """
+        nonlocal last_partial_emit_len, last_partial_emit_at
+        # 模型还没处理完的块可能恰好包含下一个词，等待时不能把它算进停顿。
+        clock = elapsed_audio + runner.finished_samples / SAMPLE_RATE if waiting else _cur_audio_sec()
+        if waiting and runner.waiting_for_word and token_buffer.rstrip()[-1] not in STRONG_END_PUNCT:
+            return False
+        if not _try_cut(max(last_token_at, clock)):
+            return False
+        if token_buffer.strip():
+            _emit_partial(token_buffer.strip())
+            last_partial_emit_len = len(token_buffer)
+            last_partial_emit_at = wall_time
+        return True
+
+    def emit_pending_partial(now: float):
+        nonlocal last_partial_emit_len, last_partial_emit_at
+        if len(token_buffer) == last_partial_emit_len or now - last_partial_emit_at < PARTIAL_EMIT_COOLDOWN_SEC:
+            return
+        text = token_buffer.strip()
+        if len(text) >= 2:
+            _emit_partial(text)
+            last_partial_emit_len = len(token_buffer)
+            last_partial_emit_at = now
+
+    def consume(update: StreamUpdate):
+        nonlocal current_sample, token_buffer, last_token_at, buffer_start_at
+        nonlocal last_partial_emit_len, last_partial_emit_at
+        current_sample = update.sample
+        was_empty = not token_buffer.strip()
+        token_buffer += update.text
+        if update.reason:
+            if token_buffer.strip():
+                _emit_final(token_buffer, _cur_audio_sec(), update.reason)
+            token_buffer = ""
+            last_partial_emit_len = last_partial_emit_at = 0
+            if update.reason == "overflow":
+                print("[audio] 推理落后采集，已跳过被覆盖的音频", file=sys.stderr)
+            if update.reason != "pause":
+                speed_window.clear()
+            return
+
+        now_mono = time.monotonic()
+        # 切句按模型实际读到的音频时间，不能把 CPU 推理耗时当成说话停顿。
+        # 屏幕刷新节流仍用墙钟，避免追赶积压音频时刷屏。
+        last_token_at = _cur_audio_sec()
+        if was_empty:
+            buffer_start_at = last_token_at
+
+        # ---- final emit 决策: 4 级触发 + 语速自适应 (先于 partial) ----
+        if _cut_and_refresh_partial(now_mono):
+            return
+
+        emit_pending_partial(now_mono)
+
+    interrupted = False
+    try:
+        while True:
+            if swap_requested and pending_source is None:
+                swap_requested = False
+                pending_source = prepare_swap()
+            try:
+                update = runner._token_queue.get(timeout=POLL_INTERVAL)
+            except queue_mod.Empty:
+                if token_buffer.strip():
+                    now = time.monotonic()
+                    if not _cut_and_refresh_partial(now, waiting=True):
+                        emit_pending_partial(now)
+                continue
+            if update is not None:
+                consume(update)
+                continue
+            if runner.error is not None:
+                raise RuntimeError("识别线程退出") from runner.error
+            if pending_source is None:
+                break
+            current_sample = runner.processed_samples
+            consume(StreamUpdate("", current_sample, "audio_switch"))
+            speed_window.clear()
+            elapsed_audio = _cur_audio_sec()
+            current_sample = 0
+            audio_source, pending_source = pending_source, None
+            runner = NemotronStreamRunner(audio_source.ring, audio_source.source_done, language)
+            runner.start()
+            logger.log_status(f"audio source → {audio_source.label}",
+                              audio_source=audio_source.label)
     except KeyboardInterrupt:
+        interrupted = True
         print("\n退出。", flush=True)
     finally:
+        for source in (pending_source, audio_source):
+            if source is not None:
+                try:
+                    source.stop()
+                except Exception as e:
+                    source.shutdown()
+                    print(f"[audio] stop() 异常: {e}", file=sys.stderr)
+        if interrupted:
+            # Ctrl-C 先结束采集，再消费模型的最后一批词。正常 EOF 已读到哨兵。
+            deadline = time.monotonic() + drain_grace_sec
+            while time.monotonic() < deadline:
+                try:
+                    update = runner._token_queue.get(timeout=max(0, deadline - time.monotonic()))
+                except queue_mod.Empty:
+                    break
+                if update is None:
+                    break
+                consume(update)
+        runner.stop()
+        runner._thread.join(timeout=1)
+        if token_buffer.strip():
+            current_sample = runner.processed_samples
+            _emit_final(token_buffer, _cur_audio_sec(), "eof")
         metrics.report()
         logger.close()
         if text_out:
             text_out.close()
-        # 关闭音频源——AudioSource.stop() 会把 audiotee 子进程 /
-        # sounddevice stream 收掉。
-        if audio_source is not None:
-            try:
-                audio_source.stop()
-            except Exception as e:  # noqa: BLE001
-                print(f"[audio] stop() 异常: {e}", file=sys.stderr)
-        if use_segdir:
-            cleanup_seg_dir()
 
 if __name__ == "__main__":
     main()

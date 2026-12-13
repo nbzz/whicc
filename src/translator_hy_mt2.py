@@ -183,7 +183,7 @@ _scene_context: str = ""
 def set_scene_context(scene: str):
     """设置翻译场景描述（由 overlay 调用）。"""
     global _scene_context
-    _scene_context = scene.strip()
+    _scene_context = scene.strip() if isinstance(scene, str) else ""
 
 
 def get_scene_context() -> str:
@@ -279,6 +279,14 @@ def normalize_context_pairs(context_pairs) -> list[dict]:
 
 # ── 全量翻译 prompt ───────────────────────────────────────────────────────────
 
+def _scene_lines(prompt_lang: str) -> list[str]:
+    scene = _scene_context
+    if not scene:
+        return []
+    label = "翻译场景：" if prompt_lang == "zh" else "Translation context: "
+    return [label + scene, ""]
+
+
 def build_messages(source_text: str, glossary_hits: dict[str, str] | None = None,
                    context=None,
                    target_lang: str = "Simplified Chinese",
@@ -292,8 +300,7 @@ def build_messages(source_text: str, glossary_hits: dict[str, str] | None = None
     lang_name = _lang_name(target_lang, prompt_lang)
     glossary_block = build_glossary_block(glossary_hits or {}, prompt_lang)
     ctx = normalize_context_pairs(context)
-    scene = _scene_context
-    parts = []
+    parts = _scene_lines(prompt_lang)
 
     if prompt_lang == "zh":
         if glossary_block:
@@ -347,8 +354,7 @@ def build_delta_messages(delta_text: str,
     prompt_lang = resolve_prompt_language(delta_text, target_lang)
     lang_name = _lang_name(target_lang, prompt_lang)
     glossary_block = build_glossary_block(glossary_hits or {}, prompt_lang)
-    scene = _scene_context
-    parts = []
+    parts = _scene_lines(prompt_lang)
 
     if prompt_lang == "zh":
         if glossary_block:
@@ -525,18 +531,14 @@ def _strip_scene_echo(text: str) -> tuple[str, bool]:
     scene = _scene_context
     if not scene:
         return out, False
-    # 场景文本出现在开头
-    if out.startswith(scene):
-        out = out[len(scene):].strip()
-        return out, True
-    # "翻译场景：" 前缀
-    for prefix in ("翻译场景：", "翻译场景:"):
+    # 只移除独立的场景行，以免把「AI 技术」开头的「AI」误删。
+    for prefix in ("", "翻译场景：", "翻译场景:", "Translation context:"):
         if out.startswith(prefix):
-            rest = out[len(prefix):]
+            rest = out[len(prefix):].lstrip()
             if rest.startswith(scene):
-                rest = rest[len(scene):].strip()
-            out = rest
-            return out, True
+                tail = rest[len(scene):].lstrip(" \t")
+                if tail.startswith(("\n", "\r")) or (prefix and not tail):
+                    return tail.strip(), True
     return out, False
 
 

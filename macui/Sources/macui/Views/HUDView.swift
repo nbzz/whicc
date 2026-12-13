@@ -1,35 +1,12 @@
 import SwiftUI
 
-/// Top-of-window chrome. Two stacked plates:
-///
-///   • `HUDBar`        — interactive controls (opacity, font, accent, …)
-///   • `StatusChips`   — read-only ASR / translation / Hermes status
-///
-/// Hides when the panel is not in focus and the user is not hovering.
-///
-/// The plate is mounted on top of the subtitle stage via
-/// `.overlay(alignment: .top)` from `ContentView` so it never
-/// participates in the subtitle's layout pass — see ContentView for
-/// the rationale (selection stability). Visibility here is a
-/// conditional `if`, with `.transition(.opacity)` for the fade. The
-/// mount/unmount is wrapped in a `withAnimation` from the caller to
-/// drive the transition; SwiftUI will not animate the transition
-/// without that.
+/// 阅读时只显示文字。鼠标移入后，顶栏提供模式切换和常用动作。
 struct HUDView: View {
     @ObservedObject var state: OverlayState
     @ObservedObject var langConfig: LangConfig
-    @Binding var style: OverlayStyle
+    let width: CGFloat
+    @State private var appearanceOpen = false
     var onOpenSettings: () -> Void
-
-    private var chromeVisible: Bool {
-        // Hide while the startup banner is showing — the banner
-        // covers the HUD's footprint anyway, and exposing both
-        // looks busy during the loading pings. Banner is dismissed
-        // when the first real subtitle arrives.
-        state.isChromeVisible
-            && state.isWindowActive
-            && !state.startupBannerVisible
-    }
 
     /// 切换音频采集源: 写 lang_config.json + 发 SIGHUP 给 whicc.py
     /// 触发热切换。SIGHUP 期间 statusText 切到 "切换音频源…"(橙色
@@ -45,27 +22,19 @@ struct HUDView: View {
     }
 
     var body: some View {
-        if chromeVisible {
-            VStack(spacing: 6) {
-                HUDBar(
-                    state: state,
-                    langConfig: langConfig,
-                    style: $style,
-                    onOpenSettings: onOpenSettings
-                )
-                StatusChips(
-                    state: state,
-                    langConfig: langConfig,
-                    onCycleAudioSource: { cycleAudioSource() }
-                )
-            }
-            .padding(.horizontal, Palette.hudHPadding)
-            .padding(.vertical, Palette.hudVPadding)
-            .glassPlate()
-            .padding(.horizontal, 12)
-            .padding(.top, 0)
-            .frame(maxWidth: .infinity, alignment: .top)
-            .transition(.opacity)
+        if state.controlsVisible || appearanceOpen {
+            HUDBar(state: state, langConfig: langConfig, width: width,
+                   appearanceOpen: $appearanceOpen, onCycleAudio: cycleAudioSource,
+                   onOpenSettings: onOpenSettings)
+                .padding(.horizontal, 6)
+                .frame(height: 30)
+                .background(Color(white: 0.09).opacity(0.97), in: RoundedRectangle(cornerRadius: 9))
+                .environment(\.colorScheme, .dark)
+                .padding(.leading, width < 680 ? Palette.windowButtonsWidth : 8)
+                .padding(.trailing, 8)
+                .padding(.top, 2)
+                .frame(maxWidth: .infinity, alignment: .top)
+                .transition(.opacity)
         }
     }
 }

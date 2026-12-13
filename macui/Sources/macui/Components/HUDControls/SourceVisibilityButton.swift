@@ -1,20 +1,16 @@
 import SwiftUI
 
-/// Eye toggle for source-text visibility.
+/// 浮窗和设置页共用同一模式选择器。
 struct SourceVisibilityButton: View {
     @ObservedObject var state: OverlayState
 
     var body: some View {
-        Button {
-            state.toggleSourceVisibility()
-        } label: {
-            Image(systemName: state.showSource ? "eye.fill" : "eye.slash.fill")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(state.showSource ? Palette.textPrimary : Palette.textSecondary)
-                .frame(width: 18, height: 18)
+        Picker("阅读方式", selection: $state.reading.mode) {
+            Text("双语").tag(ReadingPreferences.Mode.bilingual)
+            Text("译文").tag(ReadingPreferences.Mode.article)
         }
-        .buttonStyle(.plain)
+        .pickerStyle(.segmented)
+        .labelsHidden()
         .help(state.showSource ? "隐藏原文" : "显示原文")
-        .hudControl(selected: state.showSource)
     }
 }

@@ -1,13 +1,18 @@
 """Audio sources: microphone (sounddevice) and system audio (audiotee subprocess).
 
 Both sources behave the same way: capture in the background, push float32 [-1, 1]
-mono chunks into self.queue, and put a SENTINEL(None) when the stream ends. The
-downstream ASR loop (whicc.py) consumes via queue.get() directly — in-memory,
-no disk round-trip.
+mono chunks into self.queue AND self.ring, and put a SENTINEL(None) when the stream
+ends. The downstream ASR loop (whicc.py) consumes via queue.get() for legacy
+chunk-level logic, while the inference thread reads self.ring via
+AudioRing.read(start, end) for any [start, end) slice (首块零填充 / EOF drain).
 
 设计参考 livecaption (six-ddc/livecaption) 的 audio.py——单一 Python 进程
-内部多线程,音频采集跟 ASR 通过内存 queue.Queue 解耦,不再依赖外部 Swift 二进制
-长期驻守。
+内部多线程,音频采集跟 ASR 通过内存 queue.Queue + ring 解耦,不再依赖外部
+Swift 二进制长期驻守。
+
+AudioRing 借鉴 stream_asr_eof_drain.py 的同名类:
+- 全局 sample-index 存储, ring.read(start, end) 任意切片读
+- 仅 EOF drain 时允许末尾零填充
 
 历史:早期版本经 SegDirWriter 把 queue 数据写成 /tmp/whicc-seg 段文件,再由
 主循环轮询读回(0.15s 轮询 + 1s 段聚合的额外延迟,且 /tmp 被系统清理会断链)。
@@ -27,27 +32,149 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 
 import numpy as np
 
-from config import SAMPLE_RATE, SYSTEM_AUDIO_STALL_SEC
+from config import SAMPLE_RATE, SYSTEM_AUDIO_STALL_SEC, NO_DATA_FLUSH_SEC
 
 SENTINEL = None  # putting this on the queue signals the audio stream has ended
 
 
+class AudioRing:
+    """按全局 sample index 存储的有界历史音频块 (借鉴 stream_asr_eof_drain.py)。
+
+    audio.py 的采集回调往这里 append chunks;推理线程通过
+    ring.read(start, end) 拿任意 [start, end) 切片 — 首块零填充、
+    EOF drain 补零都靠 out 先 zeros 再用真实样本覆盖的语义完成。
+
+    线程安全:所有方法内部加锁。trim() 在 ASR 已经消费完的区间调用,
+    释放已经没用的 block 防止内存无限增长。
+    """
+
+    def __init__(self, max_blocks: int = 200):
+        # max_blocks 限制:超过从左 trim (采集回调粒度 ~100ms, 200 块 ≈ 20s 历史)
+        self._blocks: deque[tuple[int, np.ndarray]] = deque()
+        self._total = 0
+        self._max_blocks = max(1, max_blocks)
+        self._dropped_until = 0
+        self._lock = threading.Lock()
+        self._last_write = None
+        # 模型落后采集时，恢复播放也不能让断点两侧的音频粘在一起。
+        self._gaps: deque[int] = deque()
+        self._cond = threading.Condition(self._lock)
+
+    def append(self, data: np.ndarray) -> None:
+        """采集回调调一次:把 float32 mono 1D 数组追加到 ring。"""
+        if data is None or data.size == 0:
+            return
+        with self._cond:
+            now = time.monotonic()
+            if self._last_write is not None and now - self._last_write >= NO_DATA_FLUSH_SEC:
+                self._gaps.append(self._total)
+            self._last_write = now
+            self._blocks.append((self._total, data))
+            self._total += int(data.size)
+            # 自动 trim:超过 max_blocks 从左丢
+            while len(self._blocks) > self._max_blocks:
+                self._blocks.popleft()
+                self._dropped_until = self._blocks[0][0]
+                while self._gaps and self._gaps[0] <= self._dropped_until:
+                    self._gaps.popleft()
+            self._cond.notify_all()
+
+    @property
+    def available(self) -> int:
+        """已写入的总样本数 (monotonic 递增)。EOF 后仍递增新到达的尾巴。"""
+        with self._cond:
+            return self._total
+
+    def wait_chunk(self, origin: int, target: int, done: threading.Event,
+                   stop: threading.Event) -> tuple[int, str]:
+        """等够一块，或返回当前会话的真实结束位置。空闲时没有定时重启。"""
+        with self._cond:
+            while not stop.is_set():
+                if target <= self._dropped_until:
+                    # 历史已被采集覆盖。跳到最早可读帧，避免耗时推理整段假静音。
+                    return self._dropped_until, "overflow"
+                while self._gaps and self._gaps[0] <= origin:
+                    self._gaps.popleft()
+                if self._gaps and self._gaps[0] < target:
+                    return self._gaps[0], "audio_starve"
+                if self._total >= target:
+                    return target, ""
+                if done.is_set():
+                    return self._total, "eof"
+                timeout = None
+                if self._total > origin:
+                    timeout = self._last_write + NO_DATA_FLUSH_SEC - time.monotonic()
+                    if timeout <= 0:
+                        return self._total, "audio_starve"
+                self._cond.wait(timeout)
+            return origin, "stop"
+
+    def notify_waiters(self) -> None:
+        """外部 stop() 调:唤醒所有 ring.read 上在睡的等待者。"""
+        with self._cond:
+            self._cond.notify_all()
+
+    def read(self, start: int, end: int, *, limit: int | None = None) -> np.ndarray:
+        """读取 [start, end) 区间样本。
+
+        仅在末尾 (>= self._total) 的部分允许为零填充 — 这是 EOF drain
+        的语义:源头不再有新样本,但模型仍需要按 chunk 喂末尾几帧以识别
+        尾巴上的真实 token。
+        """
+        if end <= start:
+            return np.zeros(0, dtype=np.float32)
+        out = np.zeros(end - start, dtype=np.float32)
+        if limit is not None:
+            # 收尾期间可能已经恢复播放，下一句不能被读进这一句的补零区。
+            end = min(limit, end)
+        with self._cond:
+            for block_start, block in self._blocks:
+                block_end = block_start + block.size
+                if block_end <= start:
+                    continue
+                if block_start >= end:
+                    break
+                src_start = max(0, start - block_start)
+                src_end = min(block.size, end - block_start)
+                dst_start = max(0, block_start - start)
+                n = src_end - src_start
+                if n > 0:
+                    out[dst_start:dst_start + n] = block[src_start:src_end]
+        return out
+
+    def trim(self, before: int) -> None:
+        """删除 start + size <= before 的 block (完全在 before 之前且未来不读)。"""
+        with self._cond:
+            while self._blocks:
+                block_start, block = self._blocks[0]
+                if block_start + block.size <= before:
+                    self._blocks.popleft()
+                else:
+                    break
+
+
 class AudioSource(ABC):
-    """Audio 源基类：后台采集,float32 [-1,1] mono chunks 进 self.queue。
+    """Audio 源基类：后台采集,float32 [-1,1] mono chunks 同时进 self.queue + self.ring。
 
     子类实现 start() / stop()——具体的麦克风 vs 系统声音采集。whicc.py 主线程
-    从 source.queue.get() 读 chunks,不知道也不关心 source 是 sounddevice 还是
-    audiotee 子进程。
+    从 source.queue.get() 读 chunks 计算 RMS / 静音 / SENTINEL, ASR 推理
+    后台线程读 source.ring.read(start, end) 拿任意切片。
     """
 
     def __init__(self, label: str):
         self.label = label
         # maxsize caps memory; 队列满了丢最旧的 live frame,不阻塞采集侧
         self.queue: queue.Queue = queue.Queue(maxsize=200)
+        self.ring = AudioRing()  # 推理线程读这个; ~20s 历史足够 trim 滚动
         self._stop = threading.Event()
+        # 推理线程等待 EOF drain 时用到 (audio 源结束后还想 drain 尾巴几秒)
+        self.source_done = threading.Event()
+        # stop 优先级:stop() 设 source_done + _stop,stop_event 由外层强制 kill 用
+        self._stop_event = threading.Event()
 
     @abstractmethod
     def start(self) -> None: ...
@@ -56,7 +183,12 @@ class AudioSource(ABC):
     def stop(self) -> None: ...
 
     def _offer(self, samples: np.ndarray) -> None:
-        """Enqueue a live frame: 队列满了丢最旧,不阻塞采集侧。"""
+        """Enqueue a live frame: 队列满了丢最旧,不阻塞采集侧。
+
+        同步写 ring (queue 是消费者 + drain 兼容, ring 是 ASR 推理消费者)。
+        """
+        # ring 是 thread-safe,失败也不阻塞采集 (append 内部加锁,不会挂)
+        self.ring.append(samples)
         while True:
             try:
                 self.queue.put_nowait(samples)
@@ -74,6 +206,13 @@ class AudioSource(ABC):
             except queue.Full:
                 with contextlib.suppress(queue.Empty):
                     self.queue.get_nowait()
+
+    def shutdown(self) -> None:
+        """外部紧急关闭:唤醒所有在 ring 上睡的线程,标 source_done。"""
+        self._stop_event.set()
+        self._stop.set()
+        self.source_done.set()
+        self.ring.notify_waiters()
 
 
 class MicSource(AudioSource):
@@ -103,7 +242,7 @@ class MicSource(AudioSource):
             if self._stop.is_set():
                 return
             # indata shape = (frames, channels), 我们只要 mono
-            self._offer(indata[:, 0].copy().astype(np.float32))
+            self._offer(indata[:, 0].copy())
 
         self._stream = sd.InputStream(
             samplerate=SAMPLE_RATE,
@@ -124,6 +263,9 @@ class MicSource(AudioSource):
             self._stream.close()
             self._stream = None
         self._put_sentinel()
+        # 通知推理线程走 EOF drain:已写进 ring 的尾巴帧仍要被识别
+        self.source_done.set()
+        self.ring.notify_waiters()
         print(f"[audio] MicSource stopped", flush=True)
 
 
@@ -175,6 +317,7 @@ class SystemAudioSource(AudioSource):
         with SystemAudioSource._shared_lock:
             if (SystemAudioSource._shared_proc is not None
                     and SystemAudioSource._shared_proc.poll() is None):
+                self._discard_backlog(SystemAudioSource._shared_proc.stdout.fileno())
                 print(f"[audio] SystemAudioSource reusing audiotee "
                       f"subprocess pid={SystemAudioSource._shared_proc.pid}",
                       flush=True)
@@ -190,6 +333,13 @@ class SystemAudioSource(AudioSource):
         self._supervisor_thread.start()
         print(f"[audio] SystemAudioSource started: {self.audiotee_path}",
               flush=True)
+
+    @staticmethod
+    def _discard_backlog(fd: int) -> None:
+        """麦克风切回系统声音时，清掉管道中残留的旧音频。"""
+        for _ in range(16):
+            if not select.select([fd], [], [], 0)[0] or not os.read(fd, 65536):
+                break
 
     def _spawn_shared(self) -> None:
         """Spawn 模块级 audiotee 子进程。只在 _shared_proc 死了/为空时调。"""
@@ -242,6 +392,9 @@ class SystemAudioSource(AudioSource):
                     break
                 time.sleep(2.0)
         self._put_sentinel()
+        # 通知推理线程 EOF:即使 audiotee 真死了不再有数据, 推理也跑完已积累的尾巴
+        self.source_done.set()
+        self.ring.notify_waiters()
 
     def _pump(self, proc: subprocess.Popen) -> str:
         """Forward the shared audiotee process's PCM into the queue until it ends.

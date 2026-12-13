@@ -28,7 +28,7 @@ final class LangConfig: ObservableObject {
     /// 链可指定本机用跟主 URL 不同的模型(比如远端跑 qwen2.5-32b-instruct,
     /// 空串 = 跟 translation_model 一样。切换后需重启 translate_stream 生效。
     @Published var translationFallbackModel: String = ""
-    /// 翻译节点的总开关:关 = 翻译未启用(translate_stream 启动失败退出);
+    /// 翻译节点的总开关:关 = 仅显示本地识别原文;
     /// 开 = 走远端 vLLM / LM Studio HTTP 后端。默认关 — 用户必须
     /// 显式开,即使填了 URL 也不自动启用。改完需重启 translate_stream 生效。
     @Published var translationEnabled: Bool = false
@@ -66,6 +66,7 @@ final class LangConfig: ObservableObject {
     /// /neon/coral/violet/cyan/clay/custom). Owned by `OverlayState`
     /// for the same reason as `subtitleFont` — `LangConfig` is just
     /// the persisted mirror so it survives a restart.
+    @Published private(set) var reading = ReadingPreferences()
     @Published var subtitleColor: String = "white"
     /// 自定义颜色 (state.style == .custom 时用)。hex 字符串 (#RRGGBB 或
     /// #RRGGBBAA)，方便 lang_config.json 里人来读懂也方便 Python 端将来
@@ -78,7 +79,7 @@ final class LangConfig: ObservableObject {
     /// Default size for the source line (pt). Same pattern as
     /// `transFontSize`.
     @Published var srcFontSize: CGFloat = 18
-    /// Default window background opacity (0.05–1.0). Owned by
+    /// Default window background opacity (0–1). Owned by
     /// `OverlayState.bgOpacity`; `LangConfig` is the persisted default.
     @Published var bgOpacity: CGFloat = 0.85
     /// 文字描边 / 阴影参数（用户可调）。0~1 / 0~N 区间。
@@ -249,9 +250,20 @@ final class LangConfig: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
+    func flushPendingChanges() {
+        if debouncedSaveWorkItem != nil { save() }
+    }
+
+    func setReading(_ value: ReadingPreferences) {
+        let resizing = reading.articleSize != value.articleSize
+        reading = value
+        if resizing { saveDebounced() } else { save() }
+    }
+
     func setBgOpacity(_ value: CGFloat) {
+        let toggled = value == 0 || bgOpacity == 0
         bgOpacity = value
-        saveDebounced()
+        if toggled { save() } else { saveDebounced() }
     }
 
     func setStrongShadowOpacity(_ value: Double) {
@@ -320,126 +332,51 @@ final class LangConfig: ObservableObject {
         return req
     }
 
-    func detectTranslation() {
-        guard !translationUrl.isEmpty else {
-            translationReachable = nil
+    // 同一次 /v1/models 同时更新可达状态和模型列表。主、备请求互不取消。
+    private var modelRequests: [Bool: Task<Void, Never>] = [:]
+
+    func fetchRemoteModels(fallback: Bool = false) {
+        modelRequests[fallback]?.cancel()
+        let address = fallback ? translationFallbackUrl : translationUrl
+        let key = fallback ? translationFallbackApiKey : translationApiKey
+        let base = Self.normalizeServiceBase(address)
+        updateModels(fallback: fallback, reachable: nil, ids: nil)
+        guard !base.isEmpty else { return }
+        guard let url = URL(string: "\(base)/v1/models"), url.host != nil else {
+            updateModels(fallback: fallback, reachable: false, ids: nil)
             return
         }
-        // 用 /v1/models 而不是 /health 探活: 跟 translator_hy_mt2.py 的
-        // _check_health 保持一致 — LM Studio/vLLM/Ollama 都暴露
-        // OpenAI 兼容的 /v1/models,且要求 data 非空 = 模型真的加载好了
-        // (/health 只测 server alive,刚启动还没加载模型时也返回 200)。
-        // 地址规范化(补 http:// / 去尾斜杠 / 剥 /v1 后缀)统一走
-        // normalizeServiceBase — 防呆见其注释。
-        let base = Self.normalizeServiceBase(translationUrl)
-        guard let endpoint = URL(string: "\(base)/v1/models") else {
-            translationReachable = false
-            return
+        let request = Self.authedRequest(url, apiKey: key)
+        modelRequests[fallback] = Task { [weak self] in
+            let response = try? await URLSession.shared.data(for: request)
+            guard !Task.isCancelled, let self,
+                  address == (fallback ? translationFallbackUrl : translationUrl),
+                  key == (fallback ? translationFallbackApiKey : translationApiKey) else { return }
+            let status = (response?.1 as? HTTPURLResponse)?.statusCode
+            let ids = status == 200 ? response.flatMap { Self.modelIDs($0.0) } : nil
+            // 和 Python 保持一致，部分网关不支持列出模型，仍可手动填写。
+            updateModels(fallback: fallback, reachable: ids != nil || status == 404 || status == 405,
+                         ids: ids)
         }
-        URLSession.shared.dataTask(with: Self.authedRequest(endpoint, apiKey: translationApiKey)) { [weak self] _, resp, err in
-            Task { @MainActor in
-                guard let self else { return }
-                let wasReachable = self.translationReachable
-                let nowReachable = err == nil && (resp as? HTTPURLResponse)?.statusCode == 200
-                self.translationReachable = nowReachable
-                // URL 联通后自动拉一次模型列表。触发条件：状态从不可达→可达
-                // (用户刚填对 URL) 或 URL 没变但从未拉过 (nil→true)。
-                // 用户手动点 refresh 按钮时不重复拉，因为 fetchRemoteModels
-                // 会覆盖列表——但用户主动刷新显然是想要新数据,顺便再拉一次
-                // 也不亏。直接调即可。
-                if nowReachable && (wasReachable != true) {
-                    self.fetchRemoteModels()
-                }
-            }
-        }.resume()
     }
 
-    /// GET <translationUrl>/v1models 拉远端已加载的模型列表。LM Studio /
-    /// vLLM / Ollama(OpenAI 兼容模式)都返回 `{"data": [{"id": "..."}]}`。
-    /// 成功时覆盖 `remoteModels` 并标 `remoteModelsFetched = true`。
-    /// 注意：URL 为空、解析失败、HTTP 非 2xx 都标 `false` 而不是抛错——
-    /// UI 用 `nil/false` 决定显示"获取列表"按钮或"拉取失败"重试提示。
-    func fetchRemoteModels() {
-        guard !translationUrl.isEmpty else {
-            remoteModels = []
-            remoteModelsFetched = nil
-            return
-        }
-        let base = Self.normalizeServiceBase(translationUrl)
-        guard let endpoint = URL(string: "\(base)/v1/models") else {
-            remoteModels = []
-            remoteModelsFetched = false
-            return
-        }
-        URLSession.shared.dataTask(with: Self.authedRequest(endpoint, apiKey: translationApiKey)) { [weak self] data, resp, err in
-            Task { @MainActor in
-                guard let self else { return }
-                if err != nil || data == nil {
-                    self.remoteModels = []
-                    self.remoteModelsFetched = false
-                    return
-                }
-                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    self.remoteModels = []
-                    self.remoteModelsFetched = false
-                    return
-                }
-                // 用 JSONSerialization 而非 Decodable——payload 形状因
-                // 后端略不同(Ollama 多 `object` 字段、vLLM 有 created)，
-                // 但 `data[].id` 是 OpenAI 兼容标准。容错解析。
-                guard let json = try? JSONSerialization.jsonObject(with: data!) as? [String: Any],
-                      let arr = json["data"] as? [[String: Any]] else {
-                    self.remoteModels = []
-                    self.remoteModelsFetched = false
-                    return
-                }
-                let ids = arr.compactMap { $0["id"] as? String }
-                self.remoteModels = ids
-                self.remoteModelsFetched = true
-            }
-        }.resume()
+    static func modelIDs(_ data: Data) -> [String]? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let models = json["data"] as? [[String: Any]] else { return nil }
+        return models.compactMap { $0["id"] as? String }
     }
 
-    /// GET <translationFallbackUrl>/v1/models 拉本机 fallback 已加载的模型列表。
-    /// 跟 fetchRemoteModels 同结构(同一 OpenAI 兼容协议),区别只是 URL 来源
-    /// 跟写入字段不同。两个方法独立,各自管各自的状态字段,
-    /// UI 通过 ModelPickerMenu 渲染互不干扰。
-    func fetchRemoteModelsFallback() {
-        guard !translationFallbackUrl.isEmpty else {
-            remoteModelsFallback = []
-            remoteModelsFallbackFetched = nil
-            return
+    private func updateModels(fallback: Bool, reachable: Bool?, ids: [String]?) {
+        let fetched = reachable.map { _ in ids != nil }
+        if fallback {
+            translationFallbackReachable = reachable
+            remoteModelsFallback = ids ?? []
+            remoteModelsFallbackFetched = fetched
+        } else {
+            translationReachable = reachable
+            remoteModels = ids ?? []
+            remoteModelsFetched = fetched
         }
-        let base = Self.normalizeServiceBase(translationFallbackUrl)
-        guard let endpoint = URL(string: "\(base)/v1/models") else {
-            remoteModelsFallback = []
-            remoteModelsFallbackFetched = false
-            return
-        }
-        URLSession.shared.dataTask(with: Self.authedRequest(endpoint, apiKey: translationFallbackApiKey)) { [weak self] data, resp, err in
-            Task { @MainActor in
-                guard let self else { return }
-                if err != nil || data == nil {
-                    self.remoteModelsFallback = []
-                    self.remoteModelsFallbackFetched = false
-                    return
-                }
-                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    self.remoteModelsFallback = []
-                    self.remoteModelsFallbackFetched = false
-                    return
-                }
-                guard let json = try? JSONSerialization.jsonObject(with: data!) as? [String: Any],
-                      let arr = json["data"] as? [[String: Any]] else {
-                    self.remoteModelsFallback = []
-                    self.remoteModelsFallbackFetched = false
-                    return
-                }
-                let ids = arr.compactMap { $0["id"] as? String }
-                self.remoteModelsFallback = ids
-                self.remoteModelsFallbackFetched = true
-            }
-        }.resume()
     }
 
     func detectHermes() {
@@ -467,35 +404,6 @@ final class LangConfig: ObservableObject {
                 self?.hermesReachable = proc.terminationStatus == 0
             }
         }
-    }
-
-    /// 探测本机翻译回退 URL 连通性，跟 detectTranslation 同结构。
-    /// URL 为空时把 reachable 置 nil（避免误导用户看到红色 ✗）。
-    func detectTranslationFallback() {
-        guard !translationFallbackUrl.isEmpty else {
-            translationFallbackReachable = nil
-            return
-        }
-        // 同样规范化(补 http:// / 去尾斜杠 / 剥 /v1),探活走 /v1/models
-        // (跟 detectTranslation 同逻辑,也跟 Python 端 _check_health 一致)。
-        let base = Self.normalizeServiceBase(translationFallbackUrl)
-        guard let endpoint = URL(string: "\(base)/v1/models") else {
-            translationFallbackReachable = false
-            return
-        }
-        URLSession.shared.dataTask(with: Self.authedRequest(endpoint, apiKey: translationFallbackApiKey)) { [weak self] _, resp, err in
-            Task { @MainActor in
-                guard let self else { return }
-                let wasReachable = self.translationFallbackReachable
-                let nowReachable = err == nil
-                    && (resp as? HTTPURLResponse)?.statusCode == 200
-                self.translationFallbackReachable = nowReachable
-                // URL 联通后自动拉一次 fallback 模型列表(跟主 URL detectTranslation 同逻辑)
-                if nowReachable && (wasReachable != true) {
-                    self.fetchRemoteModelsFallback()
-                }
-            }
-        }.resume()
     }
 
     // MARK: - Persistence
@@ -535,6 +443,7 @@ final class LangConfig: ObservableObject {
             if let src = json["audio_source"] as? String { self.audioSource = src }
             // 下面 4 个字段都是「外观默认值」,老配置不存在时用上面的
             // hard-coded 默认值,不会让旧用户的样式突变。
+            self.reading = ReadingPreferences(json: json)
             if let color = json["subtitle_color"] as? String { self.subtitleColor = color }
             if let hex = json["custom_color_hex"] as? String { self.customColorHex = hex }
             // `v >= 0` 接受合法的 0(用户明确想"不要阴影"或"完全透明")。
@@ -573,6 +482,7 @@ final class LangConfig: ObservableObject {
         if let font = json["subtitle_font"] as? String { self.subtitleFont = font }
         if let fav = json["favorite_fonts"] as? [String] { self.favoriteFonts = fav }
         if let src = json["audio_source"] as? String { self.audioSource = src }
+        self.reading = ReadingPreferences(json: json)
         if let color = json["subtitle_color"] as? String { self.subtitleColor = color }
         if let hex = json["custom_color_hex"] as? String { self.customColorHex = hex }
         // 跟 load() 同款 `v >= 0`(接受合法的 0)
@@ -586,6 +496,8 @@ final class LangConfig: ObservableObject {
     }
 
     private func save() {
+        debouncedSaveWorkItem?.cancel()
+        debouncedSaveWorkItem = nil
         // 先读出现有内容，把不属于 LangConfig 的字段（比如 ScenePane 写的
         // scene_text）保留下来，再覆盖 LangConfig 自己负责的 6 个键。
         // 之前是直接写一个 4 键的字典，会把文件里其他键全删掉。
@@ -600,10 +512,14 @@ final class LangConfig: ObservableObject {
             if let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 json = parsed
             } else {
-                logSave("file is not a JSON object; treating as empty")
+                logSave("invalid config, preserving file")
+                return
             }
+        } catch CocoaError.fileReadNoSuchFile {
+            // 首次保存。
         } catch {
             logSave("read existing failed: \(error)")
+            return
         }
         json["target_lang"] = targetLang
         json["source_lang"] = sourceLang
@@ -620,6 +536,7 @@ final class LangConfig: ObservableObject {
         json["subtitle_font"] = subtitleFont
         json["favorite_fonts"] = favoriteFonts
         json["audio_source"] = audioSource
+        reading.write(to: &json)
         json["subtitle_color"] = subtitleColor
         json["custom_color_hex"] = customColorHex
         json["trans_font_size"] = Double(transFontSize)
@@ -678,11 +595,11 @@ final class LangConfig: ObservableObject {
         }
         fd = newFD
         let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: newFD, eventMask: [.write, .rename], queue: .main
+            fileDescriptor: newFD, eventMask: [.write, .rename, .delete], queue: .main
         )
         src.setEventHandler { [weak self, weak src] in
             self?.load()
-            if src?.data.contains(.rename) == true {
+            if src?.data.isDisjoint(with: [.rename, .delete]) == false {
                 self?.restartWatchingRenamedFile()
             }
         }

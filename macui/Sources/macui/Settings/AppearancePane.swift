@@ -1,9 +1,6 @@
 import SwiftUI
 
-/// 字幕外观默认值设置:字体、字号、颜色、窗体透明度、目标语言。
-///
-/// 控件双写:`OverlayState`(HUD 立刻看到)+ `LangConfig`(持久化)。
-/// HUD 不写 LangConfig — 那是会话级,关掉即丢。
+/// 快捷面板与设置页共用 OverlayState，外观更改直接生效并保存。
 struct AppearancePane: View {
     @ObservedObject var state: OverlayState
     @ObservedObject var langConfig: LangConfig
@@ -21,34 +18,23 @@ struct AppearancePane: View {
             VStack(alignment: .leading, spacing: 18) {
                 // 顶部说明
                 SettingsCard {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "info.circle")
-                            .foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("默认主题设置")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text("这里改的是默认值 —— 重启 app 后仍然保留。")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                    SettingsSectionHeader(icon: "rectangle.on.rectangle", title: "阅读与外观",
+                                          tint: .accentColor, trailing: {
+                        resetButton(help: "恢复阅读默认值") {
+                            mutate {
+                                state.reading = ReadingPreferences()
+                                state.bgOpacity = Self.defaultBgOpacity
+                            }
                         }
-                    }
+                    })
+                    ReadingControls(state: state)
                 }
-
-                // 字体
-                fontCard
-
-                // 字号（译文 + 源文）
                 fontSizeCard
-
-                // 颜色
                 colorCard
-
-                // 阴影（描边 + 阴影）
-                shadowCard
-
-                // 窗体透明度
-                opacityCard
+                fontCard
+                if state.showSource && state.bgOpacity > 0 && !state.lightPanel {
+                    shadowCard
+                }
             }
         }
     }
@@ -71,7 +57,7 @@ struct AppearancePane: View {
     }
 
     /// 用户调节任何外观参数 → ping 5s 预览。让 idle 字幕区显示
-    /// 项目简介作为视觉参考。setter 里都调用 `mutate { ... }`：
+    /// 双语样例作为视觉参考。setter 里都调用 `mutate { ... }`：
     /// mutate 闭包内部所有 state 改动都会自动 ping。
     private func mutate(_ changes: () -> Void) {
         state.pingIdlePreview()
@@ -393,33 +379,29 @@ struct AppearancePane: View {
     private var fontSizeCard: some View {
         SettingsCard {
             SettingsSectionHeader(
-                icon: "textformat.size",
+                icon: "textformat.size.larger",
                 title: "字号",
                 tint: .accentColor,
                 trailing: {
-                    resetButton(help: "恢复默认字号（译文 32pt / 源文 18pt）") {
+                    resetButton(help: "恢复默认字号") {
                         mutate {
-                            state.transFontSize = Self.defaultTransFontSize
-                            state.srcFontSize = Self.defaultSrcFontSize
-                            langConfig.setTransFontSize(Self.defaultTransFontSize)
-                            langConfig.setSrcFontSize(Self.defaultSrcFontSize)
+                            if state.showSource {
+                                state.transFontSize = Self.defaultTransFontSize
+                                state.srcFontSize = Self.defaultSrcFontSize
+                            } else {
+                                state.reading.articleSize = ReadingPreferences().articleSize
+                            }
                         }
                     }
                 }
             )
             VStack(alignment: .leading, spacing: 12) {
-                fontSizeRow(
-                    label: "译文",
-                    binding: transFontSizeBinding,
-                    range: 18...52,
-                    step: 1
-                )
-                fontSizeRow(
-                    label: "源文",
-                    binding: srcFontSizeBinding,
-                    range: 12...36,
-                    step: 1
-                )
+                if state.showSource {
+                    fontSizeRow(label: "译文", binding: transFontSizeBinding, range: 12...52, step: 1)
+                    fontSizeRow(label: "源文", binding: srcFontSizeBinding, range: 9...36, step: 1)
+                } else {
+                    fontSizeRow(label: "正文字号", binding: $state.reading.articleSize, range: 14...36, step: 1)
+                }
             }
         }
     }
@@ -436,11 +418,10 @@ struct AppearancePane: View {
             Text(label)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
-                // 180pt 跟阴影卡片对齐(原来 40 vs 100 vs 140 都
-                // 错开),虽然"译文"/"源文"只有 2 字,留同样宽度让
-                // 两段视觉一致。
-                .frame(width: 180, alignment: .leading)
-            Slider(value: binding, in: range, step: step)
+                .frame(width: 76, alignment: .leading)
+            Slider(value: Binding(get: { binding.wrappedValue },
+                                  set: { binding.wrappedValue = ($0 / step).rounded() * step }), in: range)
+                .accessibilityLabel(label)
             Text("\(Int(binding.wrappedValue))pt")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
@@ -454,7 +435,6 @@ struct AppearancePane: View {
             set: { newValue in
                 mutate {
                     state.transFontSize = newValue
-                    langConfig.setTransFontSize(newValue)
                 }
             }
         )
@@ -466,7 +446,6 @@ struct AppearancePane: View {
             set: { newValue in
                 mutate {
                     state.srcFontSize = newValue
-                    langConfig.setSrcFontSize(newValue)
                 }
             }
         )
@@ -485,7 +464,6 @@ struct AppearancePane: View {
                         mutate {
                             state.style = Self.defaultStyle
                             state.customColor = nil
-                            langConfig.setSubtitleColor(Self.defaultStyle.rawValue)
                             langConfig.setCustomColorHex("")
                         }
                     }
@@ -521,7 +499,6 @@ struct AppearancePane: View {
             mutate {
                 state.style = style
                 state.customColor = nil  // 选了预设就清掉自定义
-                langConfig.setSubtitleColor(style.rawValue)
                 langConfig.setCustomColorHex("")
             }
         } label: {
@@ -561,7 +538,6 @@ private var customColorButton: some View {
                 state.customColor = newColor
                 if let hex = OverlayState.hexFromColor(newColor) {
                     langConfig.setCustomColorHex(hex)
-                    langConfig.setSubtitleColor(OverlayStyle.custom.rawValue)
                 }
             }
         }
@@ -682,89 +658,4 @@ private var customColorButton: some View {
             }
         )
     }
-
-    // MARK: - 透明度
-
-    private var opacityCard: some View {
-        SettingsCard {
-            SettingsSectionHeader(
-                icon: "circle.lefthalf.filled",
-                title: "窗体透明度",
-                tint: .accentColor,
-                trailing: {
-                    resetButton(help: "恢复默认透明度（85%）") {
-                        mutate {
-                            state.bgOpacity = Self.defaultBgOpacity
-                            langConfig.setBgOpacity(Self.defaultBgOpacity)
-                        }
-                    }
-                }
-            )
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 12) {
-                    // 范围 0.05~1.0 — 0% 这端 macOS SwiftUI Slider 有 thumb
-                    // 截断视觉 bug,所以起点挪到 0.05 让 thumb 不卡边。
-                    // 刻度 stop 跟范围同步从 0.05 起,按比例映射到 tick 位置。
-                    Slider(value: bgOpacityBinding, in: 0.05...1.0)
-                    Text("\(Int(state.bgOpacity * 100))%")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 42, alignment: .trailing)
-                }
-                opacityTicks
-            }
-        }
-    }
-
-        /// 透明度 slider 刻度行 — 5 个视觉等距 tick,数字标签对应真实透明度:
-    /// visual 0% → 0.05 / 25% → 0.2875 / 50% → 0.525 / 75% → 0.7625 / 100% → 1.0
-    /// (slider 范围 0.05~1.0 避开 macOS Slider 0 位置 thumb 截断 bug)
-    private var opacityTicks: some View {
-    HStack(spacing: 12) {
-        GeometryReader { geo in
-            let trackW = geo.size.width
-            // 5 个视觉等距位置 (0, 0.25, 0.5, 0.75, 1.0)
-            let visualStops: [Double] = [0.00, 0.25, 0.50, 0.75, 1.00]
-            // 每个视觉位置对应的 slider 实际值（5% ~ 100% 线性映射）
-            let rangeLo: Double = 0.05
-            let rangeHi: Double = 1.0
-            let valueForVisual: (Double) -> Double = { visual in
-                rangeLo + (rangeHi - rangeLo) * visual
-            }
-            ZStack(alignment: .topLeading) {
-                ForEach(visualStops.indices, id: \.self) { idx in
-                    let visual = visualStops[idx]
-                    let value = valueForVisual(visual)
-                    VStack(spacing: 2) {
-                        Rectangle()
-                            .fill(Color.secondary.opacity(0.5))
-                            .frame(width: 1, height: 6)
-                        Text("\(Int(value * 100))%")
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                    }
-                    .position(x: visual * trackW, y: 11)
-                }
-            }
-            .frame(width: trackW, height: 22, alignment: .topLeading)
-        }
-        .frame(height: 22)
-        // 占位对齐 slider 行右边的 42pt 读数框
-        Color.clear.frame(width: 42)
-    }
-}
-
-    private var bgOpacityBinding: Binding<CGFloat> {
-        Binding(
-            get: { state.bgOpacity },
-            set: { newValue in
-                mutate {
-                    state.bgOpacity = newValue
-                    langConfig.setBgOpacity(newValue)
-                }
-            }
-        )
-    }
-
 }
