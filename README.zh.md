@@ -88,9 +88,9 @@ whicc 自己不带翻译模型。翻译功能依赖外部 LM Studio / vLLM 节�
 
 ### 普通用户(推荐)
 
-1. 去 [Releases](../../releases) 下载最新的 `whicc.app.zip`
-2. 解压后把 `whicc.app` 拖到 `/Applications/`
-3. 双击启动
+1. 从 [最新发布页](https://github.com/nbzz/whicc/releases/latest) 下载 `whicc-v*.dmg`。
+2. 打开磁盘映像，把 `whicc.app` 拖到「应用程序」。
+3. 从「应用程序」启动 whicc。
 
 首次启动会自动打开设置面板(也可按 `⌘,` 或点齿轮):
 

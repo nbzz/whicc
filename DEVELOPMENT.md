@@ -556,25 +556,18 @@ xcodebuild -project whicc.xcodeproj -scheme whicc -configuration Release \
 ### 发版流程
 
 ```bash
-# 1. 准备 release commit (CHANGELOG / version bump / docs)
-git checkout main
-git pull
-# ... 改代码、commit ...
+# 1. 同步 main，更新 macui/Info.plist 的两个版本号，编写 docs/releases/vX.Y.Z.md
+git switch main
+git pull --ff-only
+# 检查、提交并推送发版改动
 
-# 2. 打 tag 并 push
-git tag v0.1.0
-git push origin v0.1.0
-
-# 3. 等 ~5 分钟, GitHub Actions 跑完
-#    - macos-15 runner 上 build Release
-#    - ditto zip 出 whicc-v0.1.0.app.zip
-#    - 生成 SHA256SUMS 校验文件
-#    - 自动创建 GitHub Release v0.1.0 + 上传 zip
-#    - 触发 softprops/action-gh-release 的 generate_release_notes
-#      (从上一次 tag 到现在的 merged PR 列表自动生成发布说明)
+# 2. 确认检查通过后，推送与应用版本对应的新标签
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' macui/Info.plist)
+git tag -a "v$version" -m "whicc v$version"
+git push origin "refs/tags/v$version"
 ```
 
-用户在 GitHub Releases 页面下载 zip → 解压 → 拖到 `/Applications/` → 双击启动。
+GitHub Actions 会构建应用、校验版本和签名、生成 DMG 和 `SHA256SUMS`，再将中英文更新日志和下载文件发布到 GitHub Releases。用户打开 DMG 后把 `whicc.app` 拖到「应用程序」即可。
 
 ### ad-hoc 签名的限制
 

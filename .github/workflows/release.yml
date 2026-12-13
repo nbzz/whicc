@@ -63,8 +63,10 @@ jobs:
 
       - name: Show tag + Xcode version
         run: |
-          echo "Building ${{ github.ref_name }}"
+          echo "Building $GITHUB_REF_NAME"
           git describe --tags --always
+          test -s "docs/releases/$GITHUB_REF_NAME.md"
+          test "v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' macui/Info.plist)" = "$GITHUB_REF_NAME"
           xcodebuild -version
 
       # ---- Diagnostic snapshot (capture regardless of build outcome) ----
@@ -185,6 +187,8 @@ jobs:
         run: |
           set -euo pipefail
           APP=build/Build/Products/Release/whicc.app
+          codesign --verify --strict "$APP"
+          test "v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$GITHUB_REF_NAME"
           PY="$APP/Contents/Resources/venv/bin/python3"
           test -f "$PY" || { echo "✗ embedded python3 missing"; exit 1; }
           if otool -L "$PY" | grep -E "/Library/Frameworks/Python|/opt/homebrew"; then
@@ -214,7 +218,6 @@ jobs:
       # ditto .app in → detach → convert to UDZO. Plain dmg layout
       # (no custom Finder window) keeps the script simple; users get
       # the standard mount → drag-to-Applications flow.
-      # -size 700m: whicc.app is ~566 MB (Python venv with torch/numpy).
       # Tag name is the version, e.g. v0.1.1 → "0.1.1".
       - name: Build .dmg
         run: |
@@ -225,62 +228,25 @@ jobs:
             "build/Build/Products/Release/whicc-${GITHUB_REF_NAME}.dmg"
           ls -la "build/Build/Products/Release/whicc-${GITHUB_REF_NAME}.dmg"
 
-      # ---- Compute size + SHA256 of the .dmg (for release notes) ----
-      # The .dmg is what users download; the .app directory is internal.
-      - name: Compute .dmg size + SHA256
-        id: metadata
+      - name: Verify disk image and prepare bilingual release notes
         run: |
+          set -euo pipefail
+          DMG="whicc-$GITHUB_REF_NAME.dmg"
+          cp "docs/releases/$GITHUB_REF_NAME.md" build/release-notes.md
           cd build/Build/Products/Release
-          DMG="whicc-${GITHUB_REF_NAME}.dmg"
-          SIZE=$(du -sh "$DMG" | cut -f1)
-          BYTES=$(du -sb "$DMG" | cut -f1)
-          SHA=$(shasum -a 256 "$DMG" | cut -d' ' -f1)
-          echo "size=$SIZE"
-          echo "bytes=$BYTES"
-          echo "sha=$SHA"
-          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
-          echo "bytes=$BYTES" >> "$GITHUB_OUTPUT"
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          hdiutil verify "$DMG"
+          shasum -a 256 "$DMG" > SHA256SUMS
+          SIZE=$(du -h "$DMG" | awk '{print $1}')
+          SHA=$(cut -d' ' -f1 SHA256SUMS)
+          printf '\n**下载大小 / Download size** %s\n\n**SHA-256** `%s`\n' "$SIZE" "$SHA" >> "$GITHUB_WORKSPACE/build/release-notes.md"
 
-      # ---- Generate SHA256SUMS for the release ----
-      - name: Generate SHA256SUMS file
-        run: |
-          cd build/Build/Products/Release
-          shasum -a 256 whicc-${GITHUB_REF_NAME}.dmg > SHA256SUMS
-          cat SHA256SUMS
-
-      # ---- Create GitHub Release + upload assets ----
-      # softprops/action-gh-release handles both release creation and asset
-      # upload in one step. It uses GitHub's auto-generated release notes
-      # (which derive from merged PRs since the last tag) and lets us add
-      # extra notes via `body:`.
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          # Use the tag name as the release title; users will see "v0.1.0"
           name: ${{ github.ref_name }}
-          generate_release_notes: true   # auto-generate from merged PRs
-          body: |
-            **大小**: ${{ steps.metadata.outputs.size }}
-            **SHA256**: `${{ steps.metadata.outputs.sha }}`
-
-            下载 `whicc-${{ github.ref_name }}.dmg`，双击挂载，把
-            `whicc.app` 拖到 `/Applications/`。首次启动：右键 → 打开
-            （Gatekeeper 对 ad-hoc 签名应用的要求）。
-
-            <details>
-            <summary>English</summary>
-
-            **Size**: ${{ steps.metadata.outputs.size }}
-            **SHA256**: `${{ steps.metadata.outputs.sha }}`
-
-            Download `whicc-${{ github.ref_name }}.dmg`, double-click to
-            mount, drag `whicc.app` to `/Applications/`. First launch:
-            right-click → Open (Gatekeeper requires this for ad-hoc
-            signed builds).
-
-            </details>
+          generate_release_notes: false
+          body_path: build/release-notes.md
           files: |
             build/Build/Products/Release/whicc-${{ github.ref_name }}.dmg
             build/Build/Products/Release/SHA256SUMS

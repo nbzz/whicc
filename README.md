@@ -87,9 +87,9 @@ The translation node can be **this Mac**, **another Windows PC on your home netw
 
 ### Normal users (recommended)
 
-1. Go to [Releases](../../releases) and download the latest `whicc.app.zip`
-2. Unzip and drag `whicc.app` to `/Applications/`
-3. Double-click to launch
+1. Download the latest `whicc-v*.dmg` from [Releases](https://github.com/nbzz/whicc/releases/latest).
+2. Open the disk image and drag `whicc.app` into Applications.
+3. Open whicc from Applications.
 
 On first launch the Settings panel will open automatically (or press `⌘,` or click the gear icon):
 

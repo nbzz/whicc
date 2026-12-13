@@ -68,15 +68,16 @@ cp -R "$INPUT_APP" "$STAGING_DIR/staging/$APP_NAME"
 ln -s /Applications "$STAGING_DIR/staging/Applications"
 
 # ---- Create read-write dmg ----
-# -size 700m: whicc.app is ~566 MB (Python venv with torch/numpy
-# accounts for ~480 MB). 700m leaves ~25% headroom for future growth.
+# Leave 25% headroom for the filesystem and the embedded Python environment.
+APP_KB=$(du -sk "$STAGING_DIR/staging" | awk '{print $1}')
+IMAGE_MB=$(( (APP_KB * 5 + 4095) / 4096 + 32 ))
 # HFS+ + journaled (-c c=64,a=16,e=16) is the most universally mountable.
 # Default format is UDRW when creating from -size alone; UDRW is the
 # Apple-recommended staging format before final conversion to UDZO.
-echo "==> Creating read-write image (700m)"
+echo "==> Creating read-write image (${IMAGE_MB} MiB)"
 hdiutil create \
     -ov \
-    -size 700m \
+    -size "${IMAGE_MB}m" \
     -fs HFS+ \
     -fsargs "-c c=64,a=16,e=16" \
     -volname "whicc $VERSION" \

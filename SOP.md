@@ -100,24 +100,9 @@ export RELEASE_VERSION="0.2.0"
 
 ### 2.3 写 release notes
 
-在 `DEVELOPMENT.md` 末尾或单独的 `RELEASES.md` 加：
+将 `macui/Info.plist` 中的 `CFBundleShortVersionString` 和 `CFBundleVersion` 一起更新到目标版本号，不加前缀 v。
 
-```markdown
-# v0.2.0 — YYYY-MM-DD
-
-## 主要变更
-
-- 新功能 X
-- Bug 修复 Y
-- 文档改进 Z
-
-## 安装
-
-下载 `whicc-v0.2.0.dmg`，双击挂载，把 `whicc.app` 拖到 `/Applications/`。
-首次启动：右键 → 打开（Gatekeeper 对 ad-hoc 签名应用的要求）。
-```
-
-或者在 GitHub Release 自动生成（release.yml 用了 `generate_release_notes: true` —— 它会从 tag 之间 merged PR 自动整理）。
+在 `docs/releases/<标签>.md` 写中英文更新日志，格式参见 [v0.3.0](docs/releases/v0.3.0.md)。中文在前，英文放在 `<details>` 里。写明升级时需要采取的操作。工作流会检查版本和文件，打包后自动附上下载大小和 SHA-256。
 
 ### 2.4 验证 git 状态
 
@@ -133,7 +118,7 @@ git diff --stat   # 确认改动是预期的
 ### 3.1 提交文档改动
 
 ```bash
-git add DEVELOPMENT.md README.md  # 改的文件
+git add macui/Info.plist "docs/releases/v${RELEASE_VERSION}.md"
 git -c user.name=cyberteng -c user.email=tengzhe@aliyun.com commit -m "docs: prepare v0.2.0 release"
 git push origin main
 ```
@@ -244,7 +229,7 @@ open build/dist/whicc-0.1.1.dmg
 # 拖一次 whicc.app 到 /Applications 试装，再删掉
 ```
 
-**为什么 `-size 700m` 而不是更小**：whicc.app 包含完整 Python venv（含 PyTorch 等 ML 库），自身 ~700 MB。700m 留 ~25% 余量。
+脚本按暂存目录的实际大小创建磁盘映像，额外预留 25% 和 32 MiB。
 
 ---
 
@@ -289,10 +274,10 @@ open build/dist/whicc-0.1.1.dmg
 
 **症状**：`Build .dmg` step 报 `ditto: ... : No space left on device`，附 hdiutil 输出 `created: <rw.dmg>` 但写入中断。
 
-**原因**：dmg `-size 700m` 加上 read-write + read-only 中间产物，staging 峰值 +1.4 GB。macos-15 runner ephemeral disk 紧张（其他 step xcodegen + xcodebuild + venv 已用 10-15 GB），或本地 `/tmp` 容量受限。
+**原因**：打包期间暂存目录、读写映像和压缩成品会同时占用磁盘。macos-15 runner ephemeral disk 紧张（其他 step xcodegen + xcodebuild + venv 已用 10-15 GB），或本地 `/tmp` 容量受限。
 
 **修复**：
-1. **改大 `-size`**：如果未来 whicc.app 涨到 > 700MB，调高 `bin/build_dmg.sh` 里的 `-size`
+1. 如果磁盘空间充足但映像内空间不足，检查 `bin/build_dmg.sh` 里的 `IMAGE_MB` 计算和预留空间。
 2. **本地手动指定 TMPDIR**：`TMPDIR=/path/to/big/disk bin/build_dmg.sh 0.1.1`，staging 走大盘
 3. **`df -h` 诊断**：在 release.yml `Build .dmg` step 前一行加 `df -h /`，看 runner 剩余
 
