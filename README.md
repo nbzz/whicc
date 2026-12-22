@@ -8,7 +8,7 @@
 [![Python 3.13](https://img.shields.io/badge/Python-3.13-blue.svg)](https://www.python.org/)
 [![Swift 5.9+](https://img.shields.io/badge/Swift-5.9%2B-orange.svg)](https://www.swift.org/)
 [![CI](https://github.com/nbzz/whicc/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
-[中文 README](README.zh.md) · [Docs](DEVELOPMENT.md)
+[中文 README](README.zh.md) · [Windows version](https://github.com/nbzz/whicc-win/blob/main/README.en.md) · [Docs](DEVELOPMENT.md)
 
 <!-- Visual assets (file description in docs/screenshots/README.md):
      1) docs/screenshots/icon.png   — Top hero image, app icon
